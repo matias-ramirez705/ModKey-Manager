@@ -47,9 +47,7 @@ Instalacion:
   - modkeymanager_es.json     -> <MO2>/translations/
 
 Autor: Krou705
-Version: 2.1.0   (mantener sincronizado con PLUGIN_VERSION; lo valida
-                   scripts/validate_plugin.py — bug reportado por subirs
-                   en 2.0.0: el docstring se quedo en 1.1.0)
+Version: 3.0.0
 ================================================================================
 """
 
@@ -84,7 +82,7 @@ except ImportError:
 
 PLUGIN_NAME = "ModKey Manager"
 PLUGIN_AUTHOR = "Krou705"
-PLUGIN_VERSION = mobase.VersionInfo(2, 1, 0, mobase.ReleaseType.final) if mobase else None
+PLUGIN_VERSION = mobase.VersionInfo(3, 0, 0, mobase.ReleaseType.final) if mobase else None
 PLUGIN_DESCRIPTION = (
     "Visual hotkey conflict manager for MO2: scans mod configs (MCM/SKSE/ini/psc), "
     "highlights conflicts on a visual keyboard, mouse and gamepad and lets you fix them."
@@ -227,6 +225,7 @@ DEFAULT_CONFIG = {
     "backups": True,             # crear .bak antes de editar
     "ignored_keys": [],          # lista de codigos DX marcados como ignorados
     "gamepad_style": "xbox",     # simbolos del mando: "xbox" | "ps"
+    "update_skip": "",           # version de Nexus omitida con "Skip this version"
 }
 
 # ==================== MOTOR DE ESCANEO ====================
@@ -3423,6 +3422,7 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
         self._auto_scan_started = False
         self._mcm_ids = set()        # ids de control MCM (para mcm_settings)
         self._mcm_id_text = {}        # id -> texto descriptivo del control
+        self._update_checker = None   # v2.2.0: comprobacion contra Nexus
 
     # ==================== Metodos requeridos por MO2 ====================
 
@@ -3443,6 +3443,15 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
         self._load_translations()
         self._debug_log(f"[INIT] Language: {self._language} ({len(self._translations)} translations)")
         self._detect_keyboard()
+        # v2.2.0: comprobacion automatica de actualizaciones contra la
+        # pagina de Nexus del plugin (silenciosa si falla; ver _UpdateChecker
+        # al final del archivo). Requiere estar logueado en Nexus desde MO2.
+        try:
+            if mobase is not None and organizer is not None:
+                self._update_checker = _UpdateChecker(self, organizer)
+                self._update_checker.start()
+        except Exception:
+            pass
         return True
 
     def name(self):
@@ -3655,8 +3664,33 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
         except Exception:
             pass
         try:
-            import locale
-            loc = locale.getdefaultlocale()[0] or ''
+            # locale.getdefaultlocale() esta deprecado desde Python 3.11 y se
+            # eliminara en 3.15: MO2 2.5.x ya trae Python 3.11 y escribia un
+            # DeprecationWarning al log de los usuarios (reportado con MO2
+            # 2.5.2). Reemplazo sin deprecar:
+            #  - Windows: GetUserDefaultLocaleName via ctypes (es lo que
+            #    getdefaultlocale hacia internamente). Devuelve "es-ES" con
+            #    guion; se normaliza a guion bajo.
+            #  - Otros SO (Wine/Linux): variables LC_ALL/LC_MESSAGES/LANG.
+            #  - Python < 3.11: la llamada clasica, que alli no avisa.
+            loc = ''
+            if sys.platform.startswith('win'):
+                try:
+                    import ctypes
+                    buf = ctypes.create_unicode_buffer(85)
+                    if ctypes.windll.kernel32.GetUserDefaultLocaleName(buf, 85):
+                        loc = buf.value or ''
+                except Exception:
+                    loc = ''
+            if not loc:
+                loc = (os.environ.get('LC_ALL')
+                       or os.environ.get('LC_MESSAGES')
+                       or os.environ.get('LANG')
+                       or '')
+            if not loc and sys.version_info < (3, 11):
+                import locale
+                loc = locale.getdefaultlocale()[0] or ''
+            loc = (loc or '').replace('-', '_')
             if loc:
                 lang = loc.split('_')[0].lower()
                 if len(lang) == 2 and lang.isalpha():
@@ -4660,6 +4694,241 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
 
         self._heartbeat_monitor_thread = threading.Thread(target=monitor, daemon=True)
         self._heartbeat_monitor_thread.start()
+
+
+# ==================== ACTUALIZACIONES DESDE NEXUS (v2.2.0) ====================
+#
+# Mecanismo adaptado del usado por "MO2 Improved" (mod 201313 de Nexus): en
+# lugar de una clave de API propia, se reutiliza el NexusBridge de MO2
+# (organizer.createNexusBridge()), que consulta la API de Nexus con la sesion
+# con la que el usuario ya esta logueado en MO2 (Ajustes > Nexus). Por eso
+# no hay que pedir ninguna clave a nadie.
+#
+# Flujo:
+#   1. 5 segundos despues de cargar el plugin se pide a Nexus la descripcion
+#      del mod, que incluye la version publicada en la pagina.
+#   2. Si la version de Nexus es mayor que la instalada, aparece un cuadro
+#      NO modal con tres botones:
+#        - "Get it on Nexus"  -> abre la pestana Files del mod en el navegador.
+#        - "Skip this version"-> guarda la version en la config del plugin
+#                               (clave update_skip) y no vuelve a avisar de
+#                               ESA version concreta (las siguientes si).
+#        - "Later"            -> cierra y no hace nada.
+#   3. Cualquier fallo (sin login de Nexus, sin red, señal con otra firma en
+#      una version futura de MO2...) solo deja rastro en el debug log: el
+#      arranque de MO2 nunca se interrumpe ni se molesta al usuario.
+#
+# La comprobacion es independiente del juego gestionado: el plugin vive en la
+# pagina de Skyrim SE, asi que siempre se consulta "SkyrimSE" aunque MO2 este
+# gestionando Fallout 4, TTW, etc.
+
+NEXUS_GAME = "SkyrimSE"                    # nombre del juego en Nexus (nxm)
+NEXUS_DOMAIN = "skyrimspecialedition"      # dominio de la pagina del mod
+NEXUS_MOD_ID = 201454                      # pagina de ModKey Manager en Nexus
+NEXUS_URL = f"https://www.nexusmods.com/{NEXUS_DOMAIN}/mods/{NEXUS_MOD_ID}"
+NEXUS_FILES_URL = NEXUS_URL + "?tab=files"
+UPDATE_START_DELAY_MS = 5000               # espera tras cargar el plugin
+
+# Qt tolerante: MO2 2.5.x usa PyQt6; MO2 2.4 usaba PyQt5. Si no hay Qt (tests
+# fuera de MO2), el comprobador simplemente queda desactivado.
+try:
+    from PyQt6.QtCore import QTimer, QUrl
+    from PyQt6.QtGui import QDesktopServices
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+    _UPD_QT = True
+    _UPD_ICON_INFO = QMessageBox.Icon.Information
+    _UPD_ROLE_ACCEPT = QMessageBox.ButtonRole.AcceptRole
+    _UPD_ROLE_SKIP = QMessageBox.ButtonRole.DestructiveRole
+    _UPD_ROLE_LATER = QMessageBox.ButtonRole.RejectRole
+except ImportError:
+    try:
+        from PyQt5.QtCore import QTimer, QUrl
+        from PyQt5.QtGui import QDesktopServices
+        from PyQt5.QtWidgets import QApplication, QMessageBox
+        _UPD_QT = True
+        _UPD_ICON_INFO = QMessageBox.Information
+        _UPD_ROLE_ACCEPT = QMessageBox.AcceptRole
+        _UPD_ROLE_SKIP = QMessageBox.DestructiveRole
+        _UPD_ROLE_LATER = QMessageBox.RejectRole
+    except ImportError:
+        QTimer = QUrl = QDesktopServices = QApplication = QMessageBox = None
+        _UPD_QT = False
+        _UPD_ICON_INFO = _UPD_ROLE_ACCEPT = _UPD_ROLE_SKIP = _UPD_ROLE_LATER = None
+
+
+class _UpdateChecker:
+    """Comprueba en Nexus si hay una version mas nueva de ModKey Manager.
+
+    Todo es defensivo: cualquier excepcion se traga y se anota en el debug
+    log (nunca hubo que romper MO2 por un aviso de actualizacion).
+    """
+
+    def __init__(self, plugin, organizer):
+        self._plugin = plugin
+        self._organizer = organizer
+        self._bridge = None
+        self._box = None          # referencia al cuadro abierto (evita GC)
+        self._started = False
+
+    def _dbg(self, msg):
+        try:
+            self._plugin._debug_log(msg)
+        except Exception:
+            pass
+
+    def start(self):
+        """Programa la comprobacion automatica (una sola vez por sesion)."""
+        if self._started:
+            return
+        self._started = True
+        if not _UPD_QT or self._organizer is None:
+            return
+        try:
+            QTimer.singleShot(UPDATE_START_DELAY_MS, self._request)
+        except Exception as e:
+            self._dbg(f"[UPDATE] No se pudo programar la comprobacion: {e}")
+
+    def _ensure_bridge(self):
+        """Crea (una sola vez) el puente hacia la API de Nexus de MO2."""
+        if self._bridge is not None:
+            return True
+        try:
+            self._bridge = self._organizer.createNexusBridge()
+            self._bridge.descriptionAvailable.connect(self._on_description)
+            self._bridge.requestFailed.connect(self._on_failed)
+            return True
+        except Exception as e:
+            self._dbg(f"[UPDATE] NexusBridge no disponible: {e}")
+            self._bridge = None
+            return False
+
+    def _request(self):
+        try:
+            if self._ensure_bridge():
+                self._bridge.requestDescription(NEXUS_GAME, NEXUS_MOD_ID, None)
+                self._dbg(f"[UPDATE] Consultando {NEXUS_DOMAIN}/mods/{NEXUS_MOD_ID} ...")
+        except Exception as e:
+            self._dbg(f"[UPDATE] Error al consultar Nexus: {e}")
+
+    def _on_failed(self, *args):
+        try:
+            self._dbg("[UPDATE] Peticion fallida (sin login de Nexus o sin red?): "
+                      + ", ".join(str(a) for a in args[-2:] if str(a)))
+        except Exception:
+            pass
+
+    def _on_description(self, *args):
+        try:
+            # Senal: (gameName, modID, userData, resultDict, [error, msg])
+            if len(args) < 4:
+                return
+            try:
+                if int(args[1]) != NEXUS_MOD_ID:
+                    return
+            except Exception:
+                return
+            data = args[3] if isinstance(args[3], dict) else {}
+            remote = str(data.get("version") or "").strip()
+            if not remote:
+                self._dbg("[UPDATE] Nexus no devolvio version; se ignora")
+                return
+            if not self._is_newer(remote):
+                self._dbg(f"[UPDATE] Al dia (instalada {self._installed()}, "
+                          f"Nexus {remote})")
+                return
+            if str(self._plugin._config.get("update_skip", "") or "") == remote:
+                self._dbg(f"[UPDATE] Version {remote} disponible, "
+                          f"omitida por el usuario")
+                return
+            self._dbg(f"[UPDATE] Version {remote} disponible "
+                      f"(instalada {self._installed()})")
+            self._notify(remote)
+        except Exception as e:
+            self._dbg(f"[UPDATE] Error procesando la respuesta: {e}")
+
+    def _installed(self):
+        try:
+            v = self._plugin.version()
+            try:
+                return v.displayString()
+            except Exception:
+                try:
+                    return v.displayString(4)
+                except Exception:
+                    return str(v)
+        except Exception:
+            return "?"
+
+    @staticmethod
+    def _version_parts(value):
+        nums = re.findall(r"\d+", str(value))[:3]
+        nums += ["0"] * (3 - len(nums))
+        return tuple(int(n) for n in nums)
+
+    def _is_newer(self, remote):
+        # Preferir el comparador de versiones de mobase; si la firma de
+        # VersionInfo no aceptara una cadena, respaldo numerico propio.
+        try:
+            latest = mobase.VersionInfo(remote)
+            if latest.isValid():
+                return self._plugin.version() < latest
+        except Exception:
+            pass
+        try:
+            return self._version_parts(remote) > self._version_parts(self._installed())
+        except Exception:
+            return False
+
+    def _notify(self, remote):
+        if not _UPD_QT:
+            return
+        try:
+            tr = self._plugin._tr
+
+            def _fmt(template, **kw):
+                try:
+                    return template.format(**kw)
+                except Exception:
+                    return template
+
+            parent = None
+            try:
+                parent = QApplication.activeModalWidget() or QApplication.activeWindow()
+            except Exception:
+                parent = None
+            box = QMessageBox(parent) if parent is not None else QMessageBox()
+            box.setIcon(_UPD_ICON_INFO)
+            box.setWindowTitle(tr("ModKey Manager update"))
+            box.setText(_fmt(tr("ModKey Manager {version} is available."),
+                             version=remote))
+            box.setInformativeText(_fmt(tr("You have {version}."),
+                                        version=self._installed()))
+            main_btn = box.addButton(tr("Get it on Nexus"), _UPD_ROLE_ACCEPT)
+            skip_btn = box.addButton(tr("Skip this version"), _UPD_ROLE_SKIP)
+            box.addButton(tr("Later"), _UPD_ROLE_LATER)
+            box.setDefaultButton(main_btn)
+            box.setModal(False)
+
+            def _done(_result):
+                self._box = None
+                try:
+                    clicked = box.clickedButton()
+                    if clicked is main_btn:
+                        QDesktopServices.openUrl(QUrl(NEXUS_FILES_URL))
+                    elif clicked is skip_btn:
+                        try:
+                            self._plugin._config["update_skip"] = remote
+                            self._plugin._save_config()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+            box.finished.connect(_done)
+            self._box = box
+            box.show()
+        except Exception as e:
+            self._dbg(f"[UPDATE] No se pudo mostrar el aviso: {e}")
 
 
 # ==================== REGISTRO DEL PLUGIN EN MO2 ====================
