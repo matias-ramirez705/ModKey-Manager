@@ -70,6 +70,7 @@
   "km.edit": "Edit",
   "km.open_file": "Open file",
   "km.open_location": "Open location",
+  "km.copies_tooltip": "This same file exists in {n} active mods. The game only sees this copy (the one from the highest-priority mod).",
   "km.ignore": "Ignore conflict",
   "km.unignore": "Stop ignoring",
   "km.ignored_ok": "Key ignored (shown in purple)",

@@ -47,7 +47,9 @@ Instalacion:
   - modkeymanager_es.json     -> <MO2>/translations/
 
 Autor: Krou705
-Version: 3.0.0
+Version: 3.1.0   (mantener sincronizado con PLUGIN_VERSION; lo valida
+                   scripts/validate_plugin.py — bug reportado por subirs
+                   en 2.0.0: el docstring se quedo en 1.1.0)
 ================================================================================
 """
 
@@ -82,7 +84,7 @@ except ImportError:
 
 PLUGIN_NAME = "ModKey Manager"
 PLUGIN_AUTHOR = "Krou705"
-PLUGIN_VERSION = mobase.VersionInfo(3, 0, 0, mobase.ReleaseType.final) if mobase else None
+PLUGIN_VERSION = mobase.VersionInfo(3, 1, 0, mobase.ReleaseType.final) if mobase else None
 PLUGIN_DESCRIPTION = (
     "Visual hotkey conflict manager for MO2: scans mod configs (MCM/SKSE/ini/psc), "
     "highlights conflicts on a visual keyboard, mouse and gamepad and lets you fix them."
@@ -248,6 +250,10 @@ class HotkeyScanner:
     JSON_EXTS = {".json"}
     TEXT_EXTS = {".ini", ".txt", ".toml", ".cfg", ".xml", ".yaml", ".yml"}
     SCRIPT_EXTS = {".psc"}
+    # Extensiones donde aplica el sombreado por VARIABLE entre pares
+    # defaultX.ini / X.ini (v3.1.0). El .xml y el .json quedan fuera: el
+    # patron defaultsettings.ini + settings.ini es de ini/texto.
+    INI_LIKE_EXTS = {".ini", ".txt", ".cfg", ".toml"}
 
     # Nombres de variable que casi seguro son un atajoo. Se comprueban como
     # subcadena sobre el nombre completo en minusculas.
@@ -353,6 +359,69 @@ class HotkeyScanner:
             if p == "settings" and i > 0 and low[i - 1] == "mcm":
                 return True
         return False
+
+    @staticmethod
+    def default_sibling_name(filename):
+        """Si `filename` es la variante 'default' de otro archivo del mismo
+        directorio, devuelve el nombre del hermano; si no, None.
+        Ejemplos: defaultsettings.ini -> settings.ini,
+                  Default_Config.cfg  -> config.cfg,
+                  defaults.ini        -> s.ini (hermano inexistente: no pasa
+                  nada, la busqueda simplemente no encuentra pareja).
+        Se usa para el sombreado por VARIABLE (v3.1.0): algunos mods SKSE
+        traen un defaultsettings.ini con los valores de fabrica y un
+        settings.ini que su plugin lee ENCIMA, variable a variable."""
+        stem, dot, ext = str(filename).rpartition(".")
+        low = stem.lower()
+        if low.startswith("default") and len(low) > len("default"):
+            real = low[len("default"):].lstrip("_-")
+            if real:
+                return real + (("." + ext.lower()) if dot else "")
+        return None
+
+    @staticmethod
+    def collect_ini_names(abs_path):
+        """Conjunto de (seccion, nombre) definidos en un ini/texto, en
+        minusculas. Se usa para el sombreado por variable: si el
+        settings.ini efectivo redefine una variable (misma seccion y
+        nombre) que tambien existe en defaultsettings.ini, el juego usa
+        el valor del settings.ini y el default queda invalidado."""
+        out = set()
+        section = ""
+        try:
+            with open(abs_path, "r", encoding="utf-8",
+                      errors="surrogateescape") as f:
+                for raw in f:
+                    s = raw.strip()
+                    if not s or s[0] in ";#":
+                        continue
+                    if s[0] == "[" and "]" in s:
+                        section = s[1:s.index("]")].strip().lower()
+                        continue
+                    m = re.match(r"^([^=;]+?)\s*=", s)
+                    if m:
+                        out.add((section, m.group(1).strip().lower()))
+        except Exception:
+            pass
+        return out
+
+    @staticmethod
+    def ini_section_at_lines(abs_path):
+        """Mapa numero_de_linea -> seccion vigente (en minusculas) para
+        ubicar en que seccion vive cada binding de un ini."""
+        out = {}
+        section = ""
+        try:
+            with open(abs_path, "r", encoding="utf-8",
+                      errors="surrogateescape") as f:
+                for i, raw in enumerate(f, 1):
+                    s = raw.strip()
+                    if s.startswith("[") and "]" in s:
+                        section = s[1:s.index("]")].strip().lower()
+                    out[i] = section
+        except Exception:
+            return {}
+        return out
 
     # ---------- utilidades de heuristica ----------
 
@@ -741,9 +810,24 @@ class HotkeyScanner:
 
     # ---------- escaneo de un mod ----------
 
-    def scan_mod_folder(self, mod_name, mod_path):
-        """Escanea la carpeta de un mod y devuelve la lista de bindings."""
-        bindings = []
+    def collect_scan_files(self, mod_path):
+        """Inventario de archivos candidatos de un mod, SIN parsear nada.
+
+        Devuelve [(ruta_absoluta, ruta_relativa, diferido)] aplicando los
+        MISMOS filtros que el escaneo real: mismas extensiones, mismas
+        carpetas irrelevantes que se saltan, mismos nombres candidatos
+        (_should_scan_file) y los ajustes de usuario MCM marcados como
+        diferidos (is_mcm_settings_path).
+
+        Para que sirve: para aplicar el sombreado del sistema de archivos
+        virtual de MO2. Si el mismo archivo (misma ruta relativa) existe en
+        varios mods activos, el juego solo ve la copia del mod con MAYOR
+        prioridad (el mas abajo en la lista de mods de MO2; Overwrite esta
+        por encima de todos). Con el inventario de todos los mods en la
+        mano se decide que copia es la efectiva y solo esa se parsea
+        (v2.3.0, reportado por Arvaetar: mods vacios al final de la lista
+        para conservar ajustes propios sin perderlos al actualizar)."""
+        out = []
         try:
             for root, dirs, files in os.walk(mod_path):
                 # Optimizacion: no bajar en carpetas claramente irrelevantes
@@ -761,21 +845,43 @@ class HotkeyScanner:
                         continue
                     abs_p = os.path.join(root, fname)
                     rel_p = os.path.relpath(abs_p, mod_path)
-                    # Diferir los ajustes de usuario MCM (mcm_settings y
-                    # MCM/Settings de MCM Helper / FO4 MCM, .json o .ini):
-                    # se procesan al final, cuando ya se conocen todos los
-                    # ids de control MCM de todos los mods.
+                    # Ajustes de usuario MCM (mcm_settings y MCM/Settings de
+                    # MCM Helper / FO4 MCM, .json o .ini): diferidos, se
+                    # procesan al final, cuando ya se conocen todos los ids
+                    # de control MCM de todos los mods.
                     rel_parts = PurePosixPath(rel_p.replace("\\", "/")).parts
                     if ext in (self.JSON_EXTS | self.TEXT_EXTS) \
                             and self.is_mcm_settings_path(rel_parts):
-                        self.deferred_files.append((abs_p, rel_p, mod_name))
+                        out.append((abs_p, rel_p, True))
                         continue
-                    if not self._should_scan_file(rel_p, ext):
-                        continue
-                    bindings.extend(self.parse_file(abs_p, rel_p, mod_name))
+                    if self._should_scan_file(rel_p, ext):
+                        out.append((abs_p, rel_p, False))
         except Exception:
             pass
+        return out
+
+    def scan_files(self, mod_name, files):
+        """Parsea una lista de archivos de un mod y devuelve los bindings.
+
+        `files` son tuplas (abs, rel, diferido) de collect_scan_files();
+        los diferidos se apuntan a self.deferred_files para procesarlos al
+        final del escaneo completo (igual que hacia scan_mod_folder)."""
+        bindings = []
+        for abs_p, rel_p, deferred in files:
+            if deferred:
+                self.deferred_files.append((abs_p, rel_p, mod_name))
+                continue
+            bindings.extend(self.parse_file(abs_p, rel_p, mod_name))
         return bindings
+
+    def scan_mod_folder(self, mod_name, mod_path):
+        """Escanea la carpeta de un mod y devuelve la lista de bindings.
+
+        Mantiene la firma historica (inventario + parseo del mod entero,
+        sin sombreado entre mods). El escaneo completo de la modlist, que
+        si aplica la prioridad de MO2 para decidir que copia de cada
+        archivo es la efectiva, vive en _run_scan()."""
+        return self.scan_files(mod_name, self.collect_scan_files(mod_path))
 
 
 # ==================== HTML EMBEBIDO ====================
@@ -1292,6 +1398,8 @@ body {
 .km-action { color: var(--text); font-size: 13px; }
 .km-keyname { color: var(--c-used); font-size: 12px; font-weight: 600; }
 .km-file { color: var(--text-dim); font-size: 11px; margin-top: 3px; word-break: break-all; }
+/* v3.1.0: contador de copias del mismo archivo entre mods activos */
+.km-copies { color: var(--orange); font-weight: 600; cursor: help; }
 .km-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .km-footer { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; flex-wrap: wrap; }
 .lock-note { font-size: 11px; color: var(--orange); }
@@ -2778,7 +2886,7 @@ const KeyModal={
             <div class="km-entry-head">
               <span class="km-action"${tt}>${escapeHtml(e.action||"")}${e.comment?` <span class="km-cmt">💬</span>`:""}</span>
             </div>
-            <div class="km-file">${e.hardcoded?"🔒":"📝"} ${escapeHtml(e.file||"")}${e.line?(":"+e.line):""}</div>
+            <div class="km-file">${e.hardcoded?"🔒":"📝"} ${escapeHtml(e.file||"")}${e.line?(":"+e.line):""}${(e.copies&&e.copies>1)?` <span class="km-copies" title="${escapeHtml(I18n.t("km.copies_tooltip").replace("{n}",e.copies))}">×${e.copies}</span>`:""}</div>
             <div class="km-actions">
               ${lock?"":`<button class="btn btn-sm btn-primary" onclick="EditModal.open('${escapeHtml(e.id)}')">✏ ${escapeHtml(I18n.t("km.edit"))}</button>`}
               <button class="btn btn-sm" onclick="KeyModal.openFile('${escapeHtml(e.id)}')">📄 ${escapeHtml(I18n.t("km.open_file"))}</button>
@@ -3422,6 +3530,7 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
         self._auto_scan_started = False
         self._mcm_ids = set()        # ids de control MCM (para mcm_settings)
         self._mcm_id_text = {}        # id -> texto descriptivo del control
+        self._file_copies = {}        # v3.1.0: ruta relativa -> n.º de copias
         self._update_checker = None   # v2.2.0: comprobacion contra Nexus
 
     # ==================== Metodos requeridos por MO2 ====================
@@ -3933,12 +4042,34 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
                 continue
         return None
 
+    def _get_mod(self, mod_name):
+        """Objeto de un mod por su nombre, o None si no existe.
+
+        MO2 2.5.2 marca IOrganizer::getMod como DEPRECADA: sigue
+        funcionando pero deja un aviso "[deprecated] getMod ..." en el
+        registro de MO2 cada vez que se usa (reportado por subirs), y el
+        desarrollo actual de MO2 ya la ha eliminado de la interfaz. La via
+        oficial es IModList::getMod, o sea organizer.modList().getMod().
+        Se usa esa, y la llamada antigua queda solo como respaldo para
+        MO2 anteriores a 2.5 (donde era la API normal y no genera aviso).
+        """
+        try:
+            ml = self._organizer.modList()
+            if ml is not None:
+                return ml.getMod(mod_name)
+        except Exception:
+            pass
+        try:
+            return self._organizer.getMod(mod_name)
+        except Exception:
+            return None
+
     def _mod_path(self, mod_name):
         """Ruta absoluta de la carpeta de un mod (o Overwrite)."""
         try:
             if mod_name == "Overwrite":
                 return self._overwrite_path()
-            mod = self._organizer.getMod(mod_name)
+            mod = self._get_mod(mod_name)
             if mod is None:
                 return None
             p = mod.absolutePath()
@@ -4006,16 +4137,55 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
                 self._bindings = {}
                 self._next_bind_id = 1
                 self._scan_state["total"] = len(mods)
+            # ---- Fase 0 (v2.3.0): sombreado del sistema de archivos
+            # virtual de MO2. Si el mismo archivo (misma ruta relativa)
+            # existe en varios mods activos, el juego solo ve la copia del
+            # mod con MAYOR prioridad: el mas abajo en la lista de mods de
+            # MO2 (Overwrite esta por encima de todos). _active_mods() ya
+            # devuelve los mods en ese orden (prioridad ascendente, con
+            # Overwrite al final), asi que para cada ruta relativa basta
+            # con quedarse con la ULTIMA copia encontrada. Antes se
+            # parseaban todas las copias y los atajos de archivos
+            # sobrescritos seguian apareciendo en el teclado (caso
+            # Arvaetar: mods vacios al final de la lista para conservar
+            # ajustes propios al actualizar el mod original).
+            effective = {}   # ruta relativa normalizada -> (mod, abs, rel, diferido)
+            copies = {}       # ruta relativa normalizada -> en cuantos mods activos existe
+            total_candidates = 0
+            for m in mods:
+                path = self._mod_path(m)
+                if not path:
+                    continue
+                for abs_p, rel_p, deferred in scanner.collect_scan_files(path):
+                    total_candidates += 1
+                    rn = rel_p.replace("\\", "/").lower()
+                    copies[rn] = copies.get(rn, 0) + 1
+                    effective[rn] = (m, abs_p, rel_p, deferred)
+            per_mod = {}
+            for m, abs_p, rel_p, deferred in effective.values():
+                per_mod.setdefault(m, []).append((abs_p, rel_p, deferred))
+            # Contador de copias por archivo (v3.1.0): se expone junto al
+            # nombre del archivo en la UI ("xN" con tooltip) para que se
+            # vea cuando un mismo archivo existe en varios mods activos y
+            # el mostrado es la copia que el juego usa de verdad.
+            self._file_copies = copies
+            shadowed = total_candidates - len(effective)
+            if shadowed:
+                self._debug_log(
+                    f"[SCAN] {shadowed} archivo(s) con copia sombreada por un "
+                    f"mod de mayor prioridad: se ignora la copia perdedora "
+                    f"(el juego nunca la ve)")
+            # ---- Fase 1: parseo, solo de las copias efectivas. ----
             for i, m in enumerate(mods):
                 with self._state_lock:
                     if self._scan_state.get("cancelled"):
                         break
                     self._scan_state["index"] = i
                     self._scan_state["current"] = m
-                path = self._mod_path(m)
-                if not path:
+                files = per_mod.get(m)
+                if not files:
                     continue
-                found = scanner.scan_mod_folder(m, path)
+                found = scanner.scan_files(m, files)
                 if found:
                     with self._state_lock:
                         for b in found:
@@ -4035,6 +4205,66 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
                         self._bindings[b["id"]] = b
             self._mcm_ids = set(scanner.mcm_ids)
             self._mcm_id_text = dict(scanner.mcm_id_text)
+            # ---- Fase 3 (v3.1.0): sombreado a NIVEL DE VARIABLE entre
+            # pares defaultX.ini / X.ini (feedback de Arvaetar). Algunos
+            # mods SKSE traen un defaultsettings.ini con los valores de
+            # fabrica y un settings.ini que su plugin lee ENCIMA, variable
+            # a variable: son ARCHIVOS distintos, asi que el sombreado por
+            # ruta de la fase 0 no les aplica y sin esto la tecla por
+            # defecto seguiria apareciendo aunque el usuario la haya
+            # cambiado en settings.ini. Regla: si el archivo "real"
+            # efectivo define la MISMA variable (misma seccion y nombre,
+            # como lee la API de ini de Windows), el binding del archivo
+            # default se descarta; las variables que SOLO estan en el
+            # default siguen contando (esas si estan activas). El par se
+            # busca entre los archivos EFECTIVOS y a traves de mods: el
+            # settings.ini del usuario (en su mod de override) invalida el
+            # defaultsettings.ini del mod original, que es lo que el juego
+            # hace de verdad.
+            var_removed = 0
+            try:
+                by_name = {}   # (directorio, nombre) -> ruta normalizada
+                for rn, tup in effective.items():
+                    p = PurePosixPath(rn)
+                    by_name[(str(p.parent), p.name)] = rn
+                for rn, tup in list(effective.items()):
+                    p = PurePosixPath(rn)
+                    sib = HotkeyScanner.default_sibling_name(p.name)
+                    if not sib:
+                        continue
+                    real_rn = by_name.get((str(p.parent), sib))
+                    if not real_rn or real_rn == rn:
+                        continue
+                    dm, d_abs, d_rel, d_def = tup
+                    rm, r_abs, r_rel, r_def = effective[real_rn]
+                    d_ext = os.path.splitext(d_abs)[1].lower()
+                    r_ext = os.path.splitext(r_abs)[1].lower()
+                    if d_def or r_def or d_ext != r_ext \
+                            or d_ext not in HotkeyScanner.INI_LIKE_EXTS:
+                        continue
+                    names = HotkeyScanner.collect_ini_names(r_abs)
+                    if not names:
+                        continue
+                    secs = HotkeyScanner.ini_section_at_lines(d_abs)
+                    with self._state_lock:
+                        drop = []
+                        for bid, b in self._bindings.items():
+                            if b.get("mod") != dm \
+                                    or b["file"].replace("\\", "/").lower() != rn:
+                                continue
+                            sec = secs.get(b.get("line", 0), "")
+                            if (sec, str(b.get("action", "")).lower()) in names:
+                                drop.append(bid)
+                        for bid in drop:
+                            del self._bindings[bid]
+                            var_removed += 1
+            except Exception as e:
+                self._debug_log(f"[SCAN] Sombreado por variable: error ({e})")
+            if var_removed:
+                self._debug_log(
+                    f"[SCAN] {var_removed} binding(s) descartado(s): la "
+                    f"variable esta redefinida en el settings.ini efectivo "
+                    f"(el valor del defaultsettings.ini no esta activo)")
             with self._state_lock:
                 self._scan_state["files"] = scanner.files_scanned
                 self._scan_state["bindings"] = len(self._bindings)
@@ -4064,6 +4294,8 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             "editable": bool(b.get("editable")), "kind": b.get("kind", "dx"),
             "raw": b.get("raw_value"), "hardcoded": bool(b.get("hardcoded")),
             "source": b.get("source"), "comment": b.get("comment"),
+            "copies": self._file_copies.get(
+                str(b.get("file") or "").replace("\\", "/").lower(), 1),
         }
 
     def _rebuild_state_cache_locked(self):

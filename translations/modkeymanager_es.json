@@ -70,6 +70,7 @@
   "km.edit": "Editar",
   "km.open_file": "Abrir archivo",
   "km.open_location": "Abrir ubicación",
+  "km.copies_tooltip": "Este mismo archivo existe en {n} mods activos. El juego solo ve esta copia (la del mod con mayor prioridad).",
   "km.ignore": "Ignorar conflicto",
   "km.unignore": "Dejar de ignorar",
   "km.ignored_ok": "Control ignorado (se muestra en morado)",
