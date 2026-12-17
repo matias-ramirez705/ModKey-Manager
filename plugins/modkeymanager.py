@@ -30,7 +30,30 @@ Que hace este plugin:
       * Abrir el archivo con el editor del sistema.
       * Abrir la ubicacion del archivo en el Explorador.
       * Ignorar / dejar de ignorar el conflicto (control en morado).
+      * Ignorar una entrada concreta o el mod entero (v3.2.0): dejan
+        de contar como conflicto y desaparecen de las teclas; se gestionan
+        y restauran desde la pestana "Ignorados".
   - Pestana "Conflictos": tabla ordenada por numero de asignaciones.
+  - Pestana "Ignorados" (v3.2.0): lista de entradas y mods ignorados con
+    una columna de tipo (entrada / mod entero), cuantos atajos esta
+    ocultando cada regla y restauracion individual o masiva.
+  - Pestana "Duplicados" (v3.2.0): teclas asignadas en MAS DE UN archivo
+    de configuracion (de mods distintos o del mismo mod). Una fila por
+    archivo con el mod (carpeta), su numero de prioridad, las variables
+    que usan esa tecla en ese archivo y cual copia gana el conflicto (la
+    del mod con mayor prioridad) y cuales quedan sombreadas.
+  - Seccion "Combinaciones detectadas" (v3.3.0, EXPERIMENTAL): bajo el
+    teclado, pares modificador+tecla (patron de variable de modificador:
+    iModifierKey y familia) con su mod, archivo y variables implicadas;
+    registro extensible de detectores (COMBO_DETECTORS) para anadir
+    futuras formas de deteccion de otros mods que guarden combos de
+    otra manera.
+  - Servidor web en 127.0.0.1: puerto por defecto 9088 (v3.3.0), fuera
+    del rango 8765-8775 que otros plugins web de MO2 usan de serie (el
+    autor tenia el choque real: al abrir este plugin se le cargaba el
+    otro que tenia ese puerto); configurable (ajuste web_server_port de
+    MO2) y bind exclusivo en Windows (SO_EXCLUSIVEADDRUSE) para que
+    ningun plugin pueda robarle el puerto.
   - Engranaje (Ajustes): selector de idioma + personalizacion completa de
     colores (neon, fondo, texto, estados, brillo, layout, umbral) y opciones
     de escaneo.
@@ -47,7 +70,7 @@ Instalacion:
   - modkeymanager_es.json     -> <MO2>/translations/
 
 Autor: Krou705
-Version: 3.1.0   (mantener sincronizado con PLUGIN_VERSION; lo valida
+Version: 3.3.0   (mantener sincronizado con PLUGIN_VERSION; lo valida
                    scripts/validate_plugin.py — bug reportado por subirs
                    en 2.0.0: el docstring se quedo en 1.1.0)
 ================================================================================
@@ -84,7 +107,7 @@ except ImportError:
 
 PLUGIN_NAME = "ModKey Manager"
 PLUGIN_AUTHOR = "Krou705"
-PLUGIN_VERSION = mobase.VersionInfo(3, 1, 0, mobase.ReleaseType.final) if mobase else None
+PLUGIN_VERSION = mobase.VersionInfo(3, 3, 0, mobase.ReleaseType.final) if mobase else None
 PLUGIN_DESCRIPTION = (
     "Visual hotkey conflict manager for MO2: scans mod configs (MCM/SKSE/ini/psc), "
     "highlights conflicts on a visual keyboard, mouse and gamepad and lets you fix them."
@@ -95,8 +118,49 @@ PLUGIN_DESCRIPTION = (
 # Debug: modkeymanager_debug.txt   Config del usuario: modkeymanager_config.json
 PLUGIN_PREFIX = "modkeymanager"
 
-# Puerto del servidor web (0 = auto-seleccion entre 8765-8775).
-DEFAULT_PORT = 0
+# Puerto del servidor web. v3.3.0: antes 0 (auto-seleccion 8765-8775), un
+# rango que otros plugins de MO2 con servidor propio tambien usan de serie,
+# con el resultado de que al abrir este plugin podia cargarse el OTRO que
+# ya tenia ese puerto (reportado por el autor con su otro plugin). Ahora
+# el puerto por defecto es 9088, lejos de ese rango, y sigue siendo
+# configurable desde Ajustes de MO2 > Plugins (setting web_server_port).
+# El 0 conserva el sentido de "auto": probar 9088, 9089... hasta 9098.
+DEFAULT_PORT = 9088
+# Rango de auto-seleccion (web_server_port=0) y de respaldo (puerto fijo
+# ocupado): 9088-9098. El rango viejo 8765-8775 se abandona por lo de arriba.
+AUTO_PORT_RANGE = range(9088, 9099)
+
+
+class _ExclusiveHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer con bind exclusivo del puerto (v3.3.0).
+
+    Historia: el bug "abro ModKey Manager y me carga OTRO plugin". En
+    Windows, un socket con SO_REUSEADDR (que http.server activa por
+    defecto: HTTPServer.allow_reuse_address = 1) puede bindarse sobre un
+    puerto que otro socket YA tiene abierto, y a partir de ahi se queda
+    con (parte de) las conexiones entrantes. Dos plugins de MO2 con
+    servidor web propio en el mismo puerto = ruleta rusa sobre quien le
+    atiende al navegador. SO_EXCLUSIVEADDRUSE (solo Windows) cierra esa
+    puerta: mientras tengamos el puerto, nadie mas puede bindarlo, y si
+    alguien (nosotros incluidos) lo intenta estando ocupado, recibe un
+    error en lugar de robar.
+
+    En Linux/macOS esa re-uso peligroso no existe (REUSEADDR solo afecta
+    a sockets en TIME_WAIT), asi que se mantiene el comportamiento
+    estandar de siempre (allow_reuse_address activo, que ademas evita
+    fallos de bind en los tests al reiniciar rapido el servidor).
+    """
+    allow_reuse_address = (os.name != "nt")
+
+    def server_bind(self):
+        try:
+            import socket as _socket
+            if os.name == "nt" and hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(_socket.SOL_SOCKET,
+                                       _socket.SO_EXCLUSIVEADDRUSE, 1)
+        except Exception:
+            pass
+        ThreadingHTTPServer.server_bind(self)
 
 # Tamano maximo de archivo a escanear (bytes) para no bloquear el hilo.
 MAX_SCAN_FILE_SIZE = 2 * 1024 * 1024
@@ -226,9 +290,135 @@ DEFAULT_CONFIG = {
     "include_psc": True,         # incluir scripts .psc (solo lectura)
     "backups": True,             # crear .bak antes de editar
     "ignored_keys": [],          # lista de codigos DX marcados como ignorados
+    "ignored_entries": [],      # huellas de entradas ignoradas (v3.2.0)
+    "ignored_mods": [],         # mods ignorados por completo (v3.2.0)
     "gamepad_style": "xbox",     # simbolos del mando: "xbox" | "ps"
     "update_skip": "",           # version de Nexus omitida con "Skip this version"
 }
+
+# Separador de la huella de una entrada ignorada (v3.2.0). U+001F (UNIT
+# SEPARATOR) no puede aparecer en rutas Windows ni en nombres de carpeta de
+# mods, asi que la huella "mod<US>archivo<US>accion" es inequivoca.
+FP_SEP = "\x1f"
+
+
+def binding_fingerprint(mod, file, action):
+    """Huella estable de una entrada entre escaneos (v3.2.0).
+
+    Los ids internos de binding cambian en cada escaneo, asi que las
+    entradas ignoradas se identifican por (mod, archivo, accion) SIN la
+    tecla: si el usuario reasigna la tecla, la entrada sigue ignorada
+    (lo que se ignora es el ajuste del mod, no la tecla concreta). El
+    archivo se normaliza (barras / y minusculas) porque Windows no
+    distingue mayusculas en rutas.
+    """
+    return FP_SEP.join([
+        str(mod or ""),
+        str(file or "").replace("\\", "/").lower(),
+        str(action or ""),
+    ])
+
+
+# ==================== Deteccion de combinaciones (v3.3.0, EXPERIMENTAL) ====================
+# Un "combo" es una tecla + un modificador (Shift/Ctrl/Alt u otra tecla que
+# el mod exige mantener pulsada): el "Shift+F1" de toda la vida. Cada mod lo
+# guarda a su manera, asi que la deteccion va por PATRONES y cada patron
+# vive en su propia funcion-detector. Hoy solo hay uno (variable de
+# modificador estilo iModifierKey); para soportar en el futuro otra forma de
+# guardar combinaciones (acordes de dos teclas de STB Hotkey System, JSON de
+# Modifier Key Framework, combos "42,29" de MCM, ...) basta escribir una
+# funcion nueva con el mismo contrato que las de abajo y anadirla al
+# registro COMBO_DETECTORS: la vista junta los resultados de todas.
+
+# Codigos de las teclas modificadoras clasicas (solo para documentacion /
+# referencia; la deteccion en si es por nombre de variable, y la UI nombra
+# el modificador con la tabla VK para 16/17/18 y con la DX para el resto):
+#   VK de Windows : 16 Shift, 17 Ctrl, 18 Alt
+#   DX DirectInput: 42/54 Shift izq/der, 29/157 Ctrl izq/der, 56/184 Alt izq/der
+
+
+def _name_tokens(name):
+    """Tokens de un identificador camelCase / snake_case / hungaro.
+    'iDAKModifierKey' -> ['i', 'dak', 'modifier', 'key']; la deteccion de
+    variables de modificador solo mira si estan los tokens 'modifier' y
+    'key'/'button'/'bind'/'hotkey', asi que los prefijos hungareses no
+    importan."""
+    raw = re.findall(r'[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+', str(name))
+    return [t.lower() for t in raw if t]
+
+
+def _is_modifier_var(name):
+    """True si el nombre de la variable es una de modificador (patron 1).
+
+    Cubre iModifierKey (Mark and Summon NPC Friends), iDAKModifierKey,
+    uModifierKey...: token 'modifier' + token de tecla/boton/enlace."""
+    toks = _name_tokens(name)
+    return ("modifier" in toks
+            and any(t in ("key", "button", "bind", "hotkey") for t in toks))
+
+
+def _detect_combos_modifier_var(by_file):
+    """PATRON 1 (v3.3.0, experimental): variable de modificador en el
+    mismo archivo que los atajos.
+
+    Mods como "Mark and Summon NPC Friends" o la familia iDAKModifierKey
+    guardan el modificador en una variable propia del archivo de ajustes:
+
+        iModifierKey=16    ; 16=Shift, 17=Ctrl, 18=Alt, 0=ninguno
+        iDodgeKey=35
+
+    La accion real es "mantener el modificador Y pulsar la tecla", asi que
+    la variable de modificador se empareja con cada atajo del MISMO archivo
+    (la mayoria de estos mods aplica su modificador a todos sus atajos).
+
+    Reglas del detector:
+      - variable con tokens 'modifier' + 'key'/'button'/'bind'/'hotkey'
+        (ver _is_modifier_var) y valor >= 2 (0/1 = modificador desactivado).
+      - se empareja con todos los demas bindings del mismo archivo, de
+        cualquier dispositivo (un mod puede pedir modificador + boton de
+        mando); nunca consigo misma ni con otra variable de modificador.
+      - un binding nunca aparece dos veces (ids internos unicos).
+    """
+    rows = []
+    for (mod, file), binds in by_file.items():
+        mod_vars = [b for b in binds
+                    if _is_modifier_var(b.get("action")) and
+                    isinstance(b.get("code"), int) and b["code"] >= 2]
+        if not mod_vars:
+            continue
+        mids = {id(b) for b in mod_vars}
+        bases = [b for b in binds if id(b) not in mids]
+        for mb in mod_vars:
+            for base in bases:
+                rows.append({
+                    "mod": mod, "file": file,
+                    "modifier_var": str(mb.get("action") or ""),
+                    "modifier_code": mb.get("code"),
+                    "base_var": str(base.get("action") or ""),
+                    "base_code": base.get("code"),
+                    # Candado si cualquiera de las dos variables esta fija
+                    # en un script compilado .psc.
+                    "hardcoded": bool(mb.get("hardcoded") or
+                                      base.get("hardcoded")),
+                })
+    rows.sort(key=lambda r: (str(r["mod"]).lower(), str(r["file"]).lower(),
+                             r["base_code"] or 0, str(r["base_var"]).lower()))
+    return rows
+
+
+# Registro de detectores de combinaciones. Contrato comun (respetalo al
+# anadir patrones nuevos):
+#   - ENTRADA: {(mod, archivo): [bindings EFECTIVOS, ya filtrados por las
+#     reglas de ignorar y por el sombreado VFS]}.
+#   - SALIDA: lista de filas {mod, file, modifier_var, modifier_code,
+#     base_var, base_code, hardcoded} (JSON-serializables).
+#   - Solo lectura: nunca mutar los bindings ni tocar el teclado/estadisticas
+#     (los combos hoy son una vista informativa; los conflictos siguen
+#     contando cada tecla por separado hasta que haya logica de combos).
+COMBO_DETECTORS = (
+    _detect_combos_modifier_var,
+)
+
 
 # ==================== MOTOR DE ESCANEO ====================
 # Escaner propio: recorre los mods activos, decide que archivos mirar y
@@ -1345,6 +1535,8 @@ body {
 .col-mods { min-width: 280px; }
 .col-state { width: 110px; text-align: center; }
 .col-actions { width: 180px; text-align: center; white-space: nowrap; }
+.col-detail { min-width: 240px; }
+.col-file { min-width: 220px; font-size: 12px; color: var(--text-muted); }
 .conf-badge {
   display: inline-block; min-width: 24px; text-align: center;
   border-radius: 10px; padding: 2px 7px; font-weight: 700; font-size: 12px; color: #0b0e13;
@@ -1356,7 +1548,39 @@ body {
 }
 .state-chip {
   display: inline-block; border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 600; border: 1px solid;
+  white-space: nowrap;
 }
+/* Pestana Duplicados (v3.2.0): teclas asignadas en 2+ archivos */
+.col-prio { width: 84px; text-align: center; }
+.col-keys { min-width: 110px; }
+#dup-table .col-mods { min-width: 140px; }
+.col-vars { min-width: 160px; }
+.dup-file { word-break: break-all; color: var(--text-muted); font-size: 12px; }
+.dup-winner { background: var(--c-used-bg); }
+.dup-key {
+  display: inline-block; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 0 6px; font-size: 11px; margin: 1px 2px;
+  color: var(--text-dim); white-space: nowrap; vertical-align: middle;
+}
+.dup-key.click { color: var(--c-used); border-color: var(--c-used); cursor: pointer; }
+.dup-key.click:hover { background: var(--c-used-bg); }
+/* v3.2.0: boton "Abrir ubicacion" por archivo en Duplicados */
+.col-open { width: 64px; text-align: center; }
+
+/* v3.2.0: lista de atajos ocultos desplegable en la pestana Ignorados */
+.ig-toggle {
+  color: var(--c-ignored); cursor: pointer; border-bottom: 1px dashed transparent;
+}
+.ig-toggle:hover { border-bottom-color: var(--c-ignored); }
+.ig-toggle.open { color: var(--text); font-weight: 600; }
+.ig-detail td { background: rgba(0,0,0,0.18); padding: 8px 14px 12px; }
+.ig-detail-title {
+  font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .6px; color: var(--text-dim); margin-bottom: 6px;
+}
+.ig-hb { display: flex; gap: 10px; align-items: baseline; padding: 2px 0; flex-wrap: wrap; }
+.ig-hb-action { font-size: 12px; color: var(--text); }
+.ig-hb-file { font-size: 11px; color: var(--text-dim); word-break: break-all; }
 
 /* ==================== Modal ==================== */
 .modal { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; }
@@ -1665,6 +1889,8 @@ body {
   <button class="tab" data-tab="mouse" data-i18n="tabs.mouse">Mouse</button>
   <button class="tab" data-tab="gamepad" data-i18n="tabs.gamepad">Gamepad</button>
   <button class="tab" data-tab="conflicts" data-i18n="tabs.conflicts">Conflicts</button>
+  <button class="tab" data-tab="duplicates" data-i18n="tabs.duplicates">Duplicates</button>
+  <button class="tab" data-tab="ignored" data-i18n="tabs.ignored">Ignored</button>
 </div>
 
 <!-- ==================== Content ==================== -->
@@ -1713,6 +1939,28 @@ body {
       <div class="others-title" data-i18n="kb.others_title">Other controls (unmapped)</div>
       <div style="font-size:11px;color:var(--text-dim);margin:-3px 0 6px;" data-i18n="settings.others_hint">Keys with assignments that don't exist in the selected layout are shown as chips below the keyboard.</div>
       <div class="others-row" id="others-row"></div>
+    </div>
+    <!-- ====== Combinaciones detectadas (v3.3.0, experimental) ====== -->
+    <div id="combos-wrap" style="display:none;">
+      <div class="others-title">
+        <span data-i18n="combos.title">Detected key combos</span>
+        <span id="combos-count" style="font-size:11px;color:var(--text-dim);margin-left:8px;"></span>
+        <span class="state-chip" style="border-color:var(--c-warn);color:var(--c-warn);margin-left:8px;white-space:nowrap;" data-i18n="combos.exp">Experimental</span>
+      </div>
+      <div style="font-size:11px;color:var(--text-dim);margin:-3px 0 6px;" data-i18n="combos.hint">Experimental detection: only the modifier-variable pattern (iModifierKey and friends) is recognized for now.</div>
+      <div class="table-wrap">
+        <table class="mod-table" id="combos-table">
+          <thead>
+            <tr>
+              <th class="col-keys" data-i18n="combos.col_combo">Combo</th>
+              <th class="col-mods" data-i18n="dup.col_mod">Mod (folder)</th>
+              <th class="col-file" data-i18n="dup.col_file">File</th>
+              <th class="col-vars" data-i18n="dup.col_vars">Variables</th>
+            </tr>
+          </thead>
+          <tbody id="combos-tbody"></tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -1795,6 +2043,61 @@ body {
         </tbody>
       </table>
     </div>
+  </section>
+
+  <!-- ====== Tab: Duplicados (v3.2.0): teclas en 2+ archivos ====== -->
+  <section id="tab-duplicates" class="tab-panel">
+    <div class="controls">
+      <input type="text" class="search-input" id="dup-search" data-i18n-placeholder="dup.search_placeholder" placeholder="Search key, mod, file or variable...">
+      <span style="align-self:center;font-size:12px;color:var(--text-dim);" id="dup-count"></span>
+      <span style="flex:1;"></span>
+    </div>
+    <div class="table-wrap">
+      <table class="mod-table" id="dup-table">
+        <thead>
+          <tr>
+            <th class="col-keys" data-i18n="dup.col_key">Key</th>
+            <th class="col-mods" data-i18n="dup.col_mod">Mod (folder)</th>
+            <th class="col-file" data-i18n="dup.col_file">File</th>
+            <th class="col-prio" data-i18n="dup.col_priority">Priority</th>
+            <th class="col-vars" data-i18n="dup.col_vars">Variables</th>
+            <th class="col-state" data-i18n="dup.col_state">State</th>
+            <th class="col-open" data-i18n="dup.col_open">Open</th>
+          </tr>
+        </thead>
+        <tbody id="dup-tbody">
+          <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:20px;" data-i18n="dup.empty">No key is bound in more than one file.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="hint-line" data-i18n="dup.hint">These keys are assigned in more than one config file; the copy that wins the conflict is the one from the highest-priority mod.</div>
+  </section>
+
+  <!-- ====== Tab: Ignorados (v3.2.0, peticion de Arvaetar) ====== -->
+  <section id="tab-ignored" class="tab-panel">
+    <div class="controls">
+      <input type="text" class="search-input" id="ignored-search" data-i18n-placeholder="ig.search_placeholder" placeholder="Search mod, action or file...">
+      <span style="align-self:center;font-size:12px;color:var(--text-dim);" id="ignored-count"></span>
+      <span style="flex:1;"></span>
+      <button class="btn btn-sm" id="btn-restore-all" data-i18n="ig.restore_all">Restore all</button>
+    </div>
+    <div class="table-wrap">
+      <table class="mod-table" id="ignored-table">
+        <thead>
+          <tr>
+            <th class="col-state" data-i18n="ig.col_type">Type</th>
+            <th class="col-key" data-i18n="ig.col_mod">Mod</th>
+            <th class="col-detail" data-i18n="ig.col_detail">Detail</th>
+            <th class="col-file" data-i18n="ig.col_file">File</th>
+            <th class="col-actions" data-i18n="conflicts.col_actions">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="ignored-tbody">
+          <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:20px;" data-i18n="ig.empty">Nothing ignored.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="hint-line" data-i18n="ig.hint">Ignored entries and mods don't light up keys and don't count as conflicts.</div>
   </section>
 </div>
 
@@ -2030,8 +2333,12 @@ const Api={
   startScan(){ return this._post("/api/scan"); },
   setIgnore(code,ignored){ return this._post("/api/ignore",{code:code,ignored:ignored}); },
   unignoreAll(){ return this._post("/api/unignore_all"); },
+  ignoreEntry(fp,ignored){ return this._post("/api/ignore_entry",{fp:fp,ignored:ignored}); },
+  ignoreMod(mod,ignored){ return this._post("/api/ignore_mod",{mod:mod,ignored:ignored}); },
+  clearIgnoredList(){ return this._post("/api/clear_ignored_list"); },
   openFile(id){ return this._post("/api/open_file",{id:id}); },
   openLocation(id){ return this._post("/api/open_location",{id:id}); },
+  dupOpenLocation(path){ return this._post("/api/dup_open_location",{path:path}); },
   getBinding(id){ return this._post("/api/binding",{id:id}); },
   editBinding(id,newCode){ return this._post("/api/edit_binding",{id:id,new_code:newCode}); },
   setConfig(cfg){ return this._post("/api/set_config",cfg); },
@@ -2377,6 +2684,52 @@ function renderOthersChips(){
   }
 }
 window.renderOthersChips=renderOthersChips;
+
+// ==================== Combinaciones detectadas (v3.3.0, experimental) ====================
+// Vista bajo el teclado: los pares modificador+tecla que los detectores del
+// backend han reconocido (hoy solo el patron de variable iModifierKey;
+// mas patrones en futuras versiones). Es informativa: NO cambia el estado
+// de las teclas ni los conflictos, y cada tecla sigue contandose por
+// separado (la logica de conflictos entre combos llegara en una version
+// futura).
+function renderCombos(){
+  const st=AppState.state;
+  const wrap=document.getElementById("combos-wrap");
+  const tb=document.getElementById("combos-tbody");
+  if(!st||!wrap||!tb) return;
+  const combos=st.combos||[];
+  if(!combos.length){
+    wrap.style.display="none";
+    tb.innerHTML="";
+    return;
+  }
+  wrap.style.display="";
+  document.getElementById("combos-count").textContent=
+    I18n.t("combos.count").replace("{n}",combos.length);
+  tb.innerHTML=combos.map(c=>{
+    // Nombre del modificador: los VK clasicos (16/17/18: Shift/Ctrl/Alt,
+    // como los guarda p. ej. Mark and Summon NPC Friends) se nombran con
+    // la tabla VK (quitando el prefijo "VK " de la tabla, que ahi distingue
+    // codigos VK de DX); cualquier otra tecla (modificador compartido
+    // arbitrario, estilo Modifier Key Framework) con la tabla DX normal.
+    const vkN=KeyTables.vkName(c.modifier_code);
+    const mn=vkN?String(vkN).replace(/^VK\s+/,""):KeyTables.name(c.modifier_code);
+    const bn=KeyTables.name(c.base_code);
+    // El chip del combo abre el detalle de la tecla base: ahi salen las
+    // asignaciones del archivo, incluida la propia variable del modificador.
+    const chipTt=escapeHtml(I18n.t("combos.open_tt"));
+    const comboChip=`<span class="dup-key click" title="${chipTt}" onclick="KeyModal.open(${c.base_code})">${escapeHtml(mn)} + ${escapeHtml(bn)}</span>`;
+    const vars=`<span style="color:var(--c-used);">${escapeHtml(c.modifier_var)}</span> + ${escapeHtml(c.base_var)}`+
+      (c.hardcoded?` <span class="lock-note" title="${escapeHtml(I18n.t("km.hardcoded"))}">🔒</span>`:"");
+    return`<tr>
+      <td class="col-keys">${comboChip}</td>
+      <td class="col-mods"><span class="mini-mod" title="${escapeHtml(c.mod||"")}">${escapeHtml(c.mod||"?")}</span></td>
+      <td class="col-file"><span class="dup-file" title="${escapeHtml(c.mod||"")} — ${escapeHtml(c.file||"")}">${escapeHtml(c.file||"?")}</span></td>
+      <td class="col-vars">${vars}</td>
+    </tr>`;
+  }).join("");
+}
+window.renderCombos=renderCombos;
 
 // ==================== Widget del teclado ====================
 const KeyboardWidget={
@@ -2755,6 +3108,8 @@ const DevicesTab={
     this._renderLang=I18n.current;
     // --- Estados de las tres vistas ---
     this.applyAllStates();
+    // --- Combinaciones detectadas (v3.3.0, experimental, bajo el teclado) ---
+    renderCombos();
   },
 };
 window.DevicesTab=DevicesTab;
@@ -2820,6 +3175,236 @@ const ConflictsTab={
   },
 };
 window.ConflictsTab=ConflictsTab;
+
+// ==================== Pestana Ignorados (v3.2.0) ====================
+const IgnoredTab={
+  _rows:[],
+  _expanded:new Set(),   // claves de reglas con la lista de atajos ocultos desplegada
+  init(){
+    document.getElementById("ignored-search").addEventListener("input",debounce(()=>{
+      this.render(AppState.state);
+    },200));
+    document.getElementById("btn-restore-all").addEventListener("click",async()=>{
+      try{
+        await Api.clearIgnoredList();
+        showToast(I18n.t("ig.all_restored"),"success");
+        await App.refreshAll(true);
+      }catch(e){ showToast(I18n.t("topbar.error")+": "+e.message,"error"); }
+    });
+  },
+  _ruleKey(r){
+    // Clave estable de la regla: sobrevive a reordenaciones y busquedas
+    // (los indices de fila no).
+    return r.type+"\u001f"+(r.type==="mod"?r.mod:r.fp);
+  },
+  render(state){
+    if(!state) return;
+    const tb=document.getElementById("ignored-tbody");
+    const list=state.ignored_list||[];
+    const q=(document.getElementById("ignored-search").value||"").toLowerCase().trim();
+    document.getElementById("ignored-count").textContent=I18n.t("ig.count").replace("{n}",list.length);
+    let rows=list;
+    if(q){
+      rows=rows.filter(r=>{
+        const keyName=(r.code!=null)?KeyTables.name(r.code):"";
+        // La busqueda tambien mira dentro de las teclas ocultas: localizar
+        // "esa tecla que ya no veo" aunque la tape un mod entero.
+        const hidden=(r.hidden_list||[]).map(b=>(b.code!=null?KeyTables.name(b.code):"")).join(" ");
+        const hay=((r.mod||"")+" "+(r.action||"")+" "+(r.file||"")+" "+keyName+" "+hidden).toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    this._rows=rows;
+    if(!rows.length){
+      tb.innerHTML=`<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:20px;">${escapeHtml(list.length===0?I18n.t("ig.empty"):I18n.t("ig.no_match"))}</td></tr>`;
+      return;
+    }
+    tb.innerHTML=rows.map((r,i)=>{
+      const isMod=r.type==="mod";
+      const key=this._ruleKey(r);
+      const open=this._expanded.has(key);
+      // Desplegable disponible cuando hay algo que desplegar: los mods
+      // siempre que oculten algo, y las entradas cuando ocultan mas de una
+      // tecla (con una sola, la propia fila ya la muestra).
+      const expandable=(r.hidden>0)&&(isMod||r.hidden>1);
+      // Columna Tipo: entrada (morado) o mod entero (naranja).
+      const typeChip=isMod
+        ?`<span class="state-chip" style="border-color:var(--c-warn);color:var(--c-warn);">📦 ${escapeHtml(I18n.t("ig.type_mod"))}</span>`
+        :`<span class="state-chip" style="border-color:var(--c-ignored);color:var(--c-ignored);">🔕 ${escapeHtml(I18n.t("ig.type_entry"))}</span>`;
+      let detail,file;
+      if(isMod){
+        detail=(r.hidden>0)
+          ?(expandable
+            ?`<span class="ig-toggle${open?" open":""}" title="${escapeHtml(I18n.t("ig.hidden_tt"))}" onclick="IgnoredTab.toggle(${i})">${open?"▾":"▸"} ${escapeHtml(I18n.t("ig.hidden_bindings").replace("{n}",r.hidden))}</span>`
+            :escapeHtml(I18n.t("ig.hidden_bindings").replace("{n}",r.hidden)))
+          :`<span style="color:var(--text-muted);">${escapeHtml(I18n.t("ig.not_in_scan"))}</span>`;
+        file="—";
+      }else{
+        const keyName=(r.code!=null)?` · <b>${escapeHtml(KeyTables.name(r.code))}</b>`:"";
+        detail=`${escapeHtml(r.action||"?")}${keyName}`+
+          ((r.hidden>0)?"":` <span style="color:var(--text-muted);font-size:11px;">(${escapeHtml(I18n.t("ig.not_in_scan"))})</span>`);
+        file=escapeHtml(r.file||"");
+      }
+      let row=`<tr>
+        <td class="col-state">${typeChip}</td>
+        <td class="col-key"><span class="mini-mod" title="${escapeHtml(r.mod||"")}">${escapeHtml(r.mod||"?")}</span></td>
+        <td class="col-detail">${detail}</td>
+        <td class="col-file">${file}</td>
+        <td class="col-actions">
+          <button class="btn btn-sm" onclick="IgnoredTab.restore(${i})">↩ ${escapeHtml(I18n.t("ig.restore"))}</button>
+        </td>
+      </tr>`;
+      // Fila desplegada: la lista de atajos que esta regla esta ocultando
+      // (v3.2.0, peticion del autor): tecla, accion y archivo de cada uno.
+      if(open&&(r.hidden_list||[]).length){
+        const items=r.hidden_list.map(b=>{
+          const nm=(b.kind==="vk_only"&&KeyTables.vkName(b.code))
+            ?escapeHtml(KeyTables.vkName(b.code))
+            :(b.code!=null?escapeHtml(KeyTables.name(b.code)):"—");
+          const raw=(b.kind==="vk_only"&&b.raw)?` <span style="color:var(--text-dim);font-size:10px;">(${escapeHtml(String(b.raw))})</span>`:"";
+          return`<div class="ig-hb">
+            <span class="dup-key" style="color:var(--c-used);border-color:var(--c-used);">${nm}${raw}</span>
+            <span class="ig-hb-action">${escapeHtml(b.action||"?")}</span>
+            <span class="ig-hb-file">${escapeHtml(b.file||"")}</span>
+          </div>`;
+        }).join("");
+        row+=`<tr class="ig-detail">
+          <td colspan="5">
+            <div class="ig-detail-title">${escapeHtml(I18n.t("ig.hidden_list_title"))}</div>
+            ${items}
+          </td>
+        </tr>`;
+      }
+      return row;
+    }).join("");
+  },
+  toggle(i){
+    // Desplegar/plegar la lista de atajos ocultos de la regla i.
+    const r=this._rows[i];
+    if(!r) return;
+    const key=this._ruleKey(r);
+    if(this._expanded.has(key)) this._expanded.delete(key);
+    else this._expanded.add(key);
+    this.render(AppState.state);
+  },
+  async restore(i){
+    // Restaurar por indice de la lista renderizada: evita incrustar
+    // huellas ni nombres de mod (con posibles comillas) en el onclick.
+    const r=this._rows[i];
+    if(!r) return;
+    try{
+      if(r.type==="mod") await Api.ignoreMod(r.mod,false);
+      else await Api.ignoreEntry(r.fp,false);
+      showToast(I18n.t(r.type==="mod"?"ig.mod_restored":"ig.entry_restored"),"success");
+      await App.refreshAll(true);
+    }catch(e){ showToast(I18n.t("topbar.error")+": "+e.message,"error"); }
+  },
+};
+window.IgnoredTab=IgnoredTab;
+
+// ==================== Pestana Duplicados (v3.2.0) ====================
+// Teclas asignadas en MAS DE UN archivo de configuracion: una fila por
+// archivo que usa la tecla, con el mod (carpeta), su prioridad MO2, las
+// variables que en ese archivo la asignan y cual copia gana el conflicto
+// (la del mod con mayor prioridad; el resto quedan sombreadas).
+const DuplicatesTab={
+  init(){
+    document.getElementById("dup-search").addEventListener("input",debounce(()=>{
+      this.render(AppState.state);
+    },200));
+  },
+  render(state){
+    if(!state) return;
+    const tb=document.getElementById("dup-tbody");
+    const groups=state.duplicates||[];
+    const q=(document.getElementById("dup-search").value||"").toLowerCase().trim();
+    document.getElementById("dup-count").textContent=I18n.t("dup.count").replace("{n}",groups.length);
+    let vis=groups;
+    if(q){
+      vis=groups.filter(g=>{
+        const rows=g.rows||[];
+        const hay=(KeyTables.name(g.code)+" "+rows.map(r=>
+          ((r.mod||"")+" "+(r.file||"")+" "+(r.actions||[]).join(" "))).join(" ")).toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    if(!vis.length){
+      tb.innerHTML=`<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:20px;">${escapeHtml(groups.length===0?I18n.t("dup.empty"):I18n.t("dup.no_match"))}</td></tr>`;
+      return;
+    }
+    let html="";
+    // v3.2.0: se guardan los grupos visibles para que los botones
+    // "Abrir ubicacion" pasen indices (gi, ri) en el onclick, sin
+    // incrustar rutas absolutas (con posibles comillas) en el HTML.
+    this._vis=vis;
+    vis.forEach((g,gi)=>{
+      const keyTt=escapeHtml(I18n.t("dup.key_files_tt").replace("{n}",g.count));
+      (g.rows||[]).forEach((r,i)=>{
+        const first=(i===0);
+        // Tecla: chip clicable (abre su detalle) en la primera fila del
+        // grupo + badge "xN archivos"; el resto, indizador a la misma.
+        const keyCell=first
+          ?`<span class="dup-key click" title="${keyTt}" onclick="DuplicatesTab.openKey(${g.code})">${escapeHtml(KeyTables.name(g.code))}</span> <span class="km-copies" title="${keyTt}">×${g.count}</span>`
+          :`<span style="color:var(--text-dim);cursor:help;" title="${keyTt}">↳</span>`;
+        // Prioridad: numero de la columna izquierda de MO2; Overwrite no
+        // tiene numero (esta por encima de todos).
+        const prioCell=(r.priority==null)
+          ?`<span class="state-chip" style="border-color:var(--orange);color:var(--orange);">${escapeHtml(I18n.t("dup.priority_top"))}</span>`
+          :String(r.priority);
+        // Variables de ESE archivo que asignan la tecla (+ candado si el
+        // valor esta fijo en un script compilado .psc).
+        const acts=r.actions||[];
+        let varsHtml;
+        if(!acts.length){
+          varsHtml=`<span style="color:var(--text-dim);">—</span>`;
+        }else{
+          varsHtml=acts.slice(0,3).map(a=>escapeHtml(a)).join(", ");
+          if(acts.length>3) varsHtml+=` <span style="color:var(--text-dim);cursor:help;" title="${escapeHtml(acts.join(", "))}">+${acts.length-3}</span>`;
+        }
+        if(r.hardcoded) varsHtml+=` <span class="lock-note" title="${escapeHtml(I18n.t("km.hardcoded"))}">🔒</span>`;
+        // Estado: gana (la copia que se aplica en el juego) o sombreada.
+        const stHtml=r.winner
+          ?`<span class="state-chip" style="border-color:var(--c-used);color:var(--c-used);" title="${escapeHtml(I18n.t("dup.winner_tt"))}">✓ ${escapeHtml(I18n.t("dup.state_winner"))}</span>`
+          :`<span class="state-chip" style="border-color:var(--border);color:var(--text-muted);" title="${escapeHtml(I18n.t("dup.shadowed_tt"))}">${escapeHtml(I18n.t("dup.state_shadowed"))}</span>`;
+        // Boton "Abrir ubicacion" (v3.2.0): cada archivo vive en la
+        // carpeta de un mod distinto; el servidor valida la ruta contra
+        // el inventario de duplicados del ultimo escaneo.
+        const openBtn=(r.path)
+          ?`<button class="btn btn-sm" title="${escapeHtml(I18n.t("dup.open_tt"))}" onclick="DuplicatesTab.openLocation(${gi},${i})">📂</button>`
+          :"";
+        html+=`<tr${r.winner?' class="dup-winner"':''}>
+          <td class="col-keys">${keyCell}</td>
+          <td class="col-mods"><span class="mini-mod" title="${escapeHtml(r.mod||"")}">${escapeHtml(r.mod||"?")}</span></td>
+          <td class="col-file"><span class="dup-file" title="${escapeHtml(r.mod||"")} — ${escapeHtml(r.file||"")}">${escapeHtml(r.file||"?")}</span></td>
+          <td class="col-prio">${prioCell}</td>
+          <td class="col-vars">${varsHtml}</td>
+          <td class="col-state">${stHtml}</td>
+          <td class="col-open">${openBtn}</td>
+        </tr>`;
+      });
+    });
+    tb.innerHTML=html;
+  },
+  openKey(code){
+    // Abrir el detalle de esa tecla: como los duplicados se calculan sobre
+    // los bindings EFECTIVOS, el modal muestra todas las copias implicadas
+    // (la ganadora y las sombreadas por prioridad de tecla).
+    KeyModal.open(code);
+  },
+  async openLocation(gi,ri){
+    // v3.2.0: abrir en el explorador la carpeta de ESTA copia (la
+    // ganadora o cualquiera de las sombreadas). Por indice: nunca se
+    // incrusta la ruta absoluta en el onclick.
+    const g=this._vis&&this._vis[gi];
+    const r=g&&(g.rows||[])[ri];
+    if(!r||!r.path) return;
+    try{
+      await Api.dupOpenLocation(r.path);
+      showToast(I18n.t("km.opening_location"),"info");
+    }catch(e){ showToast(I18n.t("topbar.error")+": "+e.message,"error"); }
+  },
+};
+window.DuplicatesTab=DuplicatesTab;
 
 // ==================== Modal de tecla/boton ====================
 const KeyModal={
@@ -2891,6 +3476,8 @@ const KeyModal={
               ${lock?"":`<button class="btn btn-sm btn-primary" onclick="EditModal.open('${escapeHtml(e.id)}')">✏ ${escapeHtml(I18n.t("km.edit"))}</button>`}
               <button class="btn btn-sm" onclick="KeyModal.openFile('${escapeHtml(e.id)}')">📄 ${escapeHtml(I18n.t("km.open_file"))}</button>
               <button class="btn btn-sm" onclick="KeyModal.openLocation('${escapeHtml(e.id)}')">📂 ${escapeHtml(I18n.t("km.open_location"))}</button>
+              <button class="btn btn-sm" onclick="KeyModal.ignoreEntry('${escapeHtml(e.id)}')" title="${escapeHtml(I18n.t("km.ignore_entry_tt"))}">🔕 ${escapeHtml(I18n.t("km.ignore_entry"))}</button>
+              <button class="btn btn-sm" onclick="KeyModal.ignoreMod('${escapeHtml(e.id)}')" title="${escapeHtml(I18n.t("km.ignore_mod_tt"))}">📦 ${escapeHtml(I18n.t("km.ignore_mod"))}</button>
             </div>
           </div>`;}).join("")}
         </div>`;
@@ -2932,6 +3519,37 @@ const KeyModal={
       await Api.openLocation(id);
       showToast(I18n.t("km.opening_location"),"info");
     }catch(e){ showToast(I18n.t("topbar.error")+": "+e.message,"error"); }
+  },
+  _findEntry(id){
+    // Busca la entrada por id entre las del control abierto. Los ids son
+    // unicos por escaneo, asi se evita incrustar nombres de mod ni huellas
+    // (que pueden llevar comillas) dentro del onclick de los botones.
+    const st=AppState.state;
+    const info=st?lookupKeyInfo(st,this.code):null;
+    const entries=(info&&info.entries)||[];
+    return entries.find(x=>String(x.id)===String(id))||null;
+  },
+  async ignoreEntry(id){
+    // v3.2.0: ignorar SOLO esta entrada (peticion de Arvaetar).
+    const e=this._findEntry(id);
+    if(!e||!e.fp) return;
+    try{
+      await Api.ignoreEntry(e.fp,true);
+      showToast(I18n.t("km.entry_ignored_ok"),"success");
+      await App.refreshAll(true);
+      if(!document.getElementById("key-modal").classList.contains("hidden")) this.open(this.code);
+    }catch(err){ showToast(I18n.t("topbar.error")+": "+err.message,"error"); }
+  },
+  async ignoreMod(id){
+    // v3.2.0: ignorar el mod ENTERO (todas sus entradas, en cualquier tecla).
+    const e=this._findEntry(id);
+    if(!e||!e.mod) return;
+    try{
+      await Api.ignoreMod(e.mod,true);
+      showToast(I18n.t("km.mod_ignored_ok"),"success");
+      await App.refreshAll(true);
+      if(!document.getElementById("key-modal").classList.contains("hidden")) this.open(this.code);
+    }catch(err){ showToast(I18n.t("topbar.error")+": "+err.message,"error"); }
   },
 };
 window.KeyModal=KeyModal;
@@ -3285,6 +3903,8 @@ const App={
     await KeyTables.load();
     DevicesTab.init();
     ConflictsTab.init();
+    IgnoredTab.init();
+    DuplicatesTab.init();
     EditModal.init();
     this.bindTopbar();
     this.bindTabs();
@@ -3381,7 +4001,11 @@ const App={
       // congelados durante el escaneo (la cache se reconstruye al final):
       // saltarla evita reconstruir cientos de filas a ritmo de sondeo
       // rapido (500 ms) cuando el unico cambio es la barra de progreso.
-      if(!(state.scan&&state.scan.running)) ConflictsTab.render(state);
+      if(!(state.scan&&state.scan.running)){
+        ConflictsTab.render(state);
+        IgnoredTab.render(state);
+        DuplicatesTab.render(state);
+      }
       this.hideReconnectOverlay();
     }catch(e){
       console.error("refreshAll error",e);
@@ -3531,6 +4155,8 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
         self._mcm_ids = set()        # ids de control MCM (para mcm_settings)
         self._mcm_id_text = {}        # id -> texto descriptivo del control
         self._file_copies = {}        # v3.1.0: ruta relativa -> n.º de copias
+        self._duplicates = []         # v3.2.0: teclas en 2+ archivos (pestana Duplicados)
+        self._mod_prio = {}           # v3.2.0: mod -> prioridad MO2 (None = Overwrite)
         self._update_checker = None   # v2.2.0: comprobacion contra Nexus
 
     # ==================== Metodos requeridos por MO2 ====================
@@ -3595,7 +4221,7 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
                 mobase.PluginSetting("auto_open_browser",
                     self._tr("Automatically open the browser when the plugin starts"), True),
                 mobase.PluginSetting("web_server_port",
-                    self._tr("Web server port (0 = auto-select from 8765-8775)"), DEFAULT_PORT),
+                    self._tr("Web server port (default 9088; 0 = auto-select from 9088-9098; if the port is taken, the next free one is used)"), DEFAULT_PORT),
                 mobase.PluginSetting("ui_language_override",
                     self._tr("Web UI language override ('auto' = follow MO2's interface language, or 'en'/'es'/... to force one). Can also be changed at runtime from the plugin's settings gear."),
                     "auto"),
@@ -3935,6 +4561,14 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             cfg["red_threshold"] = 3
         cfg["ignored_keys"] = [c for c in cfg.get("ignored_keys", [])
                                if isinstance(c, int) and MIN_KEY_CODE <= c <= MAX_KEY_CODE]
+        # v3.2.0: saneado + dedupe (conservando el orden) de las listas
+        # de ignorados nuevas.
+        cfg["ignored_entries"] = list(dict.fromkeys(
+            f for f in cfg.get("ignored_entries", [])
+            if isinstance(f, str) and f.strip()))
+        cfg["ignored_mods"] = list(dict.fromkeys(
+            m for m in cfg.get("ignored_mods", [])
+            if isinstance(m, str) and m.strip()))
         if cfg.get("gamepad_style") not in ("xbox", "ps"):
             cfg["gamepad_style"] = "xbox"
         self._config = cfg
@@ -4045,13 +4679,14 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
     def _get_mod(self, mod_name):
         """Objeto de un mod por su nombre, o None si no existe.
 
-        MO2 2.5.2 marca IOrganizer::getMod como DEPRECADA: sigue
-        funcionando pero deja un aviso "[deprecated] getMod ..." en el
-        registro de MO2 cada vez que se usa (reportado por subirs), y el
-        desarrollo actual de MO2 ya la ha eliminado de la interfaz. La via
-        oficial es IModList::getMod, o sea organizer.modList().getMod().
-        Se usa esa, y la llamada antigua queda solo como respaldo para
-        MO2 anteriores a 2.5 (donde era la API normal y no genera aviso).
+        MO2 2.5.2 marca IOrganizer::getMod como DEPRECADA y cada llamada
+        deja un aviso "[deprecated] getMod ..." en el registro de MO2
+        (reportado por subirs; el desarrollo actual de MO2 ya la ha
+        eliminado de la interfaz). La via oficial es IModList::getMod, o
+        sea organizer.modList().getMod(). v3.3.0: el respaldo obsoleto se
+        ha ELIMINADO por completo (el autor seguia viendo el aviso en su
+        log): se usa exclusivamente modList().getMod(), y si modList()
+        falla o no existe se devuelve None (nunca la llamada antigua).
         """
         try:
             ml = self._organizer.modList()
@@ -4059,10 +4694,7 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
                 return ml.getMod(mod_name)
         except Exception:
             pass
-        try:
-            return self._organizer.getMod(mod_name)
-        except Exception:
-            return None
+        return None
 
     def _mod_path(self, mod_name):
         """Ruta absoluta de la carpeta de un mod (o Overwrite)."""
@@ -4107,6 +4739,40 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             out.append("Overwrite")
         return out
 
+    def _mod_priorities(self, mods):
+        """v3.2.0: numero de prioridad de cada mod (el de la columna
+        izquierda de MO2, 1..n donde n GANA los conflictos de archivos).
+
+        Se usa la API real del perfil (IProfile.modPriority) cuando esta
+        disponible: devuelve el numero exacto que MO2 muestra en su
+        interfaz (que puede tener huecos por mods desinstalados). Si no
+        esta disponible, se aproxima con la posicion en la lista de mods
+        activos (valida mientras no haya inactivos intercalados).
+        Overwrite no tiene numero (esta por encima de todos) -> None; la
+        UI lo muestra como "Maxima"."""
+        out = {}
+        prof = None
+        try:
+            prof = self._organizer.profile()
+        except Exception:
+            prof = None
+        for i, m in enumerate(mods):
+            if m == "Overwrite":
+                out[m] = None
+                continue
+            p = None
+            if prof is not None:
+                try:
+                    v = prof.modPriority(m)
+                    if isinstance(v, int) and v >= 0:
+                        p = v
+                except Exception:
+                    p = None
+            if p is None:
+                p = i + 1   # aproximacion por posicion (prioridad ascendente)
+            out[m] = p
+        return out
+
     def _scan_progress(self, idx, total, current):
         with self._state_lock:
             self._scan_state["index"] = idx
@@ -4128,6 +4794,7 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
     def _run_scan(self):
         try:
             mods = self._active_mods()
+            mod_prio = self._mod_priorities(mods)   # v3.2.0: prioridad MO2
             scanner = HotkeyScanner(
                 deep_scan=bool(self._config.get("deep_scan", False)),
                 include_psc=bool(self._config.get("include_psc", True)),
@@ -4136,6 +4803,15 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             with self._state_lock:
                 self._bindings = {}
                 self._next_bind_id = 1
+                # v3.2.0: la pestana "Duplicados" (teclas asignadas en 2+
+                # archivos) se calcula en _rebuild_state_cache_locked a
+                # partir de los bindings efectivos, asi respeta las reglas
+                # de ignorar y se actualiza en vivo al ignorar/restaurar.
+                self._duplicates = []
+                # v3.2.0: prioridad MO2 de cada mod (numero de la columna
+                # izquierda; Overwrite = None, por encima de todos), para
+                # marcar la copia que gana cada conflicto de tecla.
+                self._mod_prio = dict(mod_prio)
                 self._scan_state["total"] = len(mods)
             # ---- Fase 0 (v2.3.0): sombreado del sistema de archivos
             # virtual de MO2. Si el mismo archivo (misma ruta relativa)
@@ -4150,7 +4826,7 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             # Arvaetar: mods vacios al final de la lista para conservar
             # ajustes propios al actualizar el mod original).
             effective = {}   # ruta relativa normalizada -> (mod, abs, rel, diferido)
-            copies = {}       # ruta relativa normalizada -> en cuantos mods activos existe
+            all_copies = {}  # v3.2.0: rn -> [(mod, abs, rel, diferido)] por prioridad ASC
             total_candidates = 0
             for m in mods:
                 path = self._mod_path(m)
@@ -4159,8 +4835,17 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
                 for abs_p, rel_p, deferred in scanner.collect_scan_files(path):
                     total_candidates += 1
                     rn = rel_p.replace("\\", "/").lower()
-                    copies[rn] = copies.get(rn, 0) + 1
                     effective[rn] = (m, abs_p, rel_p, deferred)
+                    # v3.2.0: inventario de TODAS las copias de cada ruta
+                    # (para la pestana "Duplicados"). Dentro de un mismo mod
+                    # una ruta es unica; por robustez, una repeticion dentro
+                    # del mismo mod reemplaza a la anterior.
+                    lst = all_copies.setdefault(rn, [])
+                    if lst and lst[-1][0] == m:
+                        lst[-1] = (m, abs_p, rel_p, deferred)
+                    else:
+                        lst.append((m, abs_p, rel_p, deferred))
+            copies = {rn: len(lst) for rn, lst in all_copies.items()}
             per_mod = {}
             for m, abs_p, rel_p, deferred in effective.values():
                 per_mod.setdefault(m, []).append((abs_p, rel_p, deferred))
@@ -4205,6 +4890,14 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
                         self._bindings[b["id"]] = b
             self._mcm_ids = set(scanner.mcm_ids)
             self._mcm_id_text = dict(scanner.mcm_id_text)
+            # (v3.2.0: aqui existia la "fase 2.5", que parseaba cada copia
+            # de los archivos repetidos por RUTA para la pestana
+            # Duplicados. Esa vista se rediseño: ahora la pestana muestra
+            # las TECLAS asignadas en 2+ archivos y se construye en
+            # _rebuild_state_cache_locked a partir de los bindings
+            # efectivos, respetando las reglas de ignorar. La version
+            # original por ruta se conserva en el documento reutilizable
+            # "Pestana_DuplicadosVFS_reutilizable.md".)
             # ---- Fase 3 (v3.1.0): sombreado a NIVEL DE VARIABLE entre
             # pares defaultX.ini / X.ini (feedback de Arvaetar). Algunos
             # mods SKSE traen un defaultsettings.ini con los valores de
@@ -4294,8 +4987,22 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             "editable": bool(b.get("editable")), "kind": b.get("kind", "dx"),
             "raw": b.get("raw_value"), "hardcoded": bool(b.get("hardcoded")),
             "source": b.get("source"), "comment": b.get("comment"),
+            # Huella estable para ignorar la entrada desde la UI (v3.2.0).
+            "fp": binding_fingerprint(b.get("mod"), b.get("file"), b.get("action")),
             "copies": self._file_copies.get(
                 str(b.get("file") or "").replace("\\", "/").lower(), 1),
+        }
+
+    def _hidden_summary(self, b):
+        """Resumen compacto de un binding oculto por una regla de ignorar
+        (v3.2.0, pestana Ignorados): tecla, accion, archivo y formato.
+        Sirve para mostrar QUE esta ocultando cada regla al hacer clic en
+        el contador "N atajos ocultos"."""
+        return {
+            "mod": b.get("mod"),
+            "code": b.get("code"), "action": b.get("action"),
+            "file": b.get("file"), "kind": b.get("kind", "dx"),
+            "raw": b.get("raw_value"),
         }
 
     def _rebuild_state_cache_locked(self):
@@ -4306,13 +5013,73 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
           - gamepad.keys  : codigos DX de mando (266-281)
           - keyboard.others : bindings VK sin equivalente DX (raro) y
             codigos fuera de tabla, mostrados como chips sueltos.
+        v3.2.0: las entradas ignoradas (por huella) y los mods ignorados
+        se filtran ANTES de agrupar: no encienden teclas, no cuentan en
+        estadisticas, no aparecen en conflictos ni en el desplegable de
+        mods. La pestana "Ignorados" recibe 'ignored_list' con el estado
+        de cada regla (cuantos atajos oculta y si sigue teniendo efecto)
+        y, desde v3.2.0, tambien 'hidden_list': la lista de atajos que
+        cada regla esta ocultando (tecla, accion y archivo), para poder
+        verlos desde la propia pestana haciendo clic en el contador.
+        La pestana "Duplicados" recibe 'duplicates': las TECLAS asignadas
+        en 2+ archivos de configuracion (una fila por archivo, con la
+        copia que gana el conflicto marcada por prioridad MO2), tambien
+        respetando las reglas de ignorar.
+        Debajo del teclado, la vista "Combinaciones detectadas"
+        (v3.3.0, EXPERIMENTAL) recibe 'combos': pares modificador+tecla
+        reconocidos por los detectores del registro COMBO_DETECTORS (hoy
+        solo el patron de variable iModifierKey), tambien sobre bindings
+        efectivos y respetando las reglas de ignorar.
         """
+        ignored_mods = set(self._config.get("ignored_mods", []))
+        ignored_entries = set(self._config.get("ignored_entries", []))
         keys = {}
         mouse_keys = {}
         pad_keys = {}
         others = {}
         mods_count = {}
+        # v3.2.0: por regla, la LISTA de atajos ocultos (no solo el
+        # contador): {code, action, file, kind, raw} de cada binding que
+        # la regla esta silenciando, para mostrarlos en la pestana
+        # Ignorados al hacer clic en "N atajos ocultos".
+        hidden_by_mod = {m: [] for m in ignored_mods}
+        # huella -> [atajos ocultos por esta regla]
+        hidden_by_fp = {}
+        # v3.2.0 (pestana Duplicados): tecla -> {(mod, archivo): resumen}.
+        # Una tecla es "duplicada" cuando 2+ ARCHIVOS distintos la asignan
+        # (del mismo mod o de mods distintos). Se llena ya filtrado por
+        # las reglas de ignorar: lo oculto no genera duplicados.
+        dup_by_code = {}
+        # v3.3.0 (combinaciones, experimental): bindings EFECTIVOS por
+        # (mod, archivo), la entrada de los detectores COMBO_DETECTORS.
+        effective_by_file = {}
         for b in self._bindings.values():
+            # Orden de las reglas: el mod entero subsume a la entrada (si
+            # se ignora el mod, sus entradas no llegan a evaluarse).
+            if b["mod"] in ignored_mods:
+                hidden_by_mod[b["mod"]].append(self._hidden_summary(b))
+                continue
+            fp = binding_fingerprint(b.get("mod"), b.get("file"), b.get("action"))
+            if fp in ignored_entries:
+                hidden_by_fp.setdefault(fp, []).append(self._hidden_summary(b))
+                continue
+            # v3.2.0: alimentar el inventario de duplicados por tecla
+            # (una entrada por archivo, agregando las variables que en
+            # ese archivo usan esta tecla).
+            files_map = dup_by_code.setdefault(b["code"], {})
+            fk = (b["mod"], str(b.get("file") or ""))
+            finfo = files_map.get(fk)
+            if finfo is None:
+                files_map[fk] = {
+                    "abs": b.get("abs"), "actions": [b.get("action")],
+                    "hardcoded": bool(b.get("hardcoded")),
+                }
+            else:
+                finfo["actions"].append(b.get("action"))
+                finfo["hardcoded"] = finfo["hardcoded"] and bool(b.get("hardcoded"))
+            # Combo de alimentacion de los detectores (experimental).
+            effective_by_file.setdefault(
+                (b["mod"], str(b.get("file") or "")), []).append(b)
             code = b["code"]
             if b.get("kind") == "vk_only" or code not in DX_CODES:
                 target = others
@@ -4328,6 +5095,94 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             target[cs]["count"] += 1
             target[cs]["entries"].append(self._public_binding(b))
             mods_count[b["mod"]] = mods_count.get(b["mod"], 0) + 1
+        # ---- Combinaciones detectadas (v3.3.0, EXPERIMENTAL): pares
+        # modificador+tecla por patron de guardado. Los detectores viven
+        # en el registro COMBO_DETECTORS (hoy solo el patron iModifierKey);
+        # un detector que reviente no rompe el resto de la vista.
+        combos = []
+        for detector in COMBO_DETECTORS:
+            try:
+                combos.extend(detector(effective_by_file))
+            except Exception as e:
+                self._debug_log(f"[COMBOS] detector {detector.__name__} "
+                                f"fallo: {e}")
+        # Orden estable global (mod, archivo, tecla, variable).
+        combos.sort(key=lambda r: (str(r["mod"]).lower(),
+                                   str(r["file"]).lower(),
+                                   r.get("base_code") or 0,
+                                   str(r.get("base_var")).lower()))
+        # ---- Pestana "Duplicados" (v3.2.0): teclas asignadas en 2+
+        # archivos de configuracion. Una fila por archivo: mod (carpeta),
+        # archivo, prioridad MO2, variables que usan la tecla en ese
+        # archivo y cual copia gana el conflicto: la del mod con MAYOR
+        # prioridad (Overwrite por encima de todos; a igual prioridad,
+        # p. ej. dos archivos del mismo mod, todas las copias del maximo
+        # cuentan como ganadoras porque el juego lee ambas). Se basa en
+        # los bindings EFECTIVOS (ya filtrados por sombreado VFS y por
+        # variable) y respeta las reglas de ignorar.
+        def _prio_key(r):
+            p = r.get("priority")
+            return (1, 0) if p is None else (0, p)
+
+        duplicates = []
+        for code, files_map in dup_by_code.items():
+            if len(files_map) < 2:
+                continue
+            rows = []
+            for (mod, file), finfo in files_map.items():
+                rows.append({
+                    "mod": mod, "file": file,
+                    # Ruta absoluta de ESTA copia (boton "Abrir ubicacion"
+                    # por fila; cada archivo vive en la carpeta de su mod).
+                    "path": finfo["abs"],
+                    "priority": self._mod_prio.get(mod),
+                    "actions": sorted({str(a) for a in finfo["actions"] if a}),
+                    "hardcoded": finfo["hardcoded"],
+                    "winner": False,
+                })
+            top = max(_prio_key(r) for r in rows)
+            for r in rows:
+                r["winner"] = _prio_key(r) == top
+            # Ganadoras primero; a igualdad, prioridad descendente y luego
+            # nombre de archivo (orden estable entre escaneos).
+            rows.sort(key=lambda r: (0 if r["winner"] else 1,
+                                     tuple(-x for x in _prio_key(r)),
+                                     str(r["file"]).lower()))
+            duplicates.append({"code": code, "count": len(rows),
+                               "rows": rows})
+        # Las teclas con mas archivos implicados primero; a igualdad,
+        # por codigo de tecla.
+        duplicates.sort(key=lambda g: (-g["count"], g["code"]))
+        self._duplicates = duplicates
+        # ---- Pestana "Ignorados" (v3.2.0): estado de cada regla. ----
+        ignored_list = []
+        for fp in self._config.get("ignored_entries", []):
+            hit = hidden_by_fp.get(fp)
+            if hit:
+                b = hit[0]
+                ignored_list.append({
+                    "type": "entry", "fp": fp, "mod": b.get("mod"),
+                    "action": b.get("action"), "file": b.get("file"),
+                    "code": b.get("code"), "hidden": len(hit),
+                    "hidden_list": hit,
+                })
+            else:
+                # No aparece en el ultimo escaneo (mod desactivado o
+                # archivo cambiado): la regla se conserva por si vuelve
+                # y se muestra como "sin efecto".
+                parts = fp.split(FP_SEP)
+                ignored_list.append({
+                    "type": "entry", "fp": fp,
+                    "mod": parts[0] if parts else "?",
+                    "file": parts[1] if len(parts) > 1 else "",
+                    "action": parts[2] if len(parts) > 2 else "",
+                    "code": None, "hidden": 0, "hidden_list": [],
+                })
+        for m in self._config.get("ignored_mods", []):
+            lst = hidden_by_mod.get(m, [])
+            ignored_list.append({"type": "mod", "mod": m,
+                                 "hidden": len(lst),
+                                 "hidden_list": lst})
         # Estadisticas segun umbral e ignoradas (sobre todos los dispositivos).
         threshold = self._config.get("red_threshold", 3)
         ignored = set(self._config.get("ignored_keys", []))
@@ -4360,6 +5215,9 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             "mouse": {"keys": mouse_keys},
             "gamepad": {"keys": pad_keys},
             "stats": stats,
+            "ignored_list": ignored_list,
+            "duplicates": self._duplicates,
+            "combos": combos,
             "mods": [{"name": m, "bindings": n} for m, n in
                      sorted(mods_count.items(), key=lambda x: -x[1])],
             "config": self._config,
@@ -4590,12 +5448,11 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             self._debug_log("[OPEN] startfile carpeta fallo: %r" % (e,))
             return False
 
-    def _api_open_location(self, payload):
-        with self._state_lock:
-            b = self._bindings.get(payload.get("id"))
-            if b is None:
-                return 404, "binding not found"
-            path = b["abs"]
+    def _open_path_location(self, path):
+        """Abre el explorador del sistema mostrando `path` seleccionado
+        (Windows: Explorador con /select; macOS: Finder -R; Linux: xdg-open
+        de la carpeta). Parte multiplataforma comun, usada por el popup de
+        tecla y por la pestana Duplicados. Devuelve (status, resultado)."""
         try:
             if sys.platform == "win32":
                 # El Explorador exige barras invertidas y una ruta existente.
@@ -4619,6 +5476,39 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
             return 200, {"ok": True}
         except Exception as e:
             return 500, str(e)
+
+    def _api_open_location(self, payload):
+        with self._state_lock:
+            b = self._bindings.get(payload.get("id"))
+            if b is None:
+                return 404, "binding not found"
+            path = b["abs"]
+        return self._open_path_location(path)
+
+    def _api_dup_open_location(self, payload):
+        """v3.2.0: abrir la ubicacion de UNA copia concreta de la pestana
+        Duplicados (la ganadora o cualquiera de las sombreadas, cada una en
+        la carpeta de su mod). Por seguridad solo acepta rutas presentes
+        en el inventario de duplicados del ultimo escaneo, nunca rutas
+        arbitrarias."""
+        want = payload.get("path")
+        if not isinstance(want, str) or not want:
+            return 400, "invalid path"
+
+        def _norm(p):
+            p = os.path.normpath(os.path.abspath(p))
+            return os.path.normcase(p) if sys.platform == "win32" else p
+
+        with self._state_lock:
+            known = set()
+            for g in self._duplicates or []:
+                for r in g.get("rows", []):
+                    p = r.get("path")
+                    if isinstance(p, str) and p:
+                        known.add(_norm(p))
+        if _norm(want) not in known:
+            return 404, "path not in duplicates"
+        return self._open_path_location(want)
 
     def _api_binding_detail(self, payload):
         with self._state_lock:
@@ -4663,6 +5553,55 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
 
     def _api_unignore_all(self, payload):
         self._config["ignored_keys"] = []
+        self._save_config()
+        with self._state_lock:
+            self._rebuild_state_cache_locked()
+        return 200, {"ok": True}
+
+    def _api_ignore_entry(self, payload):
+        """v3.2.0 (peticion de Arvaetar): ignorar UNA entrada concreta.
+
+        La huella identifica el ajuste (mod + archivo + accion) sin la
+        tecla, asi que la entrada sigue ignorada aunque el usuario le
+        reasigne la tecla despues. Deja de contar como conflicto y
+        desaparece de las vistas hasta que se restaure desde la pestana
+        "Ignorados"."""
+        fp = str(payload.get("fp") or "")
+        if not fp or len(fp) > 4096 or FP_SEP not in fp:
+            return 400, "invalid fp"
+        ignored = bool(payload.get("ignored", True))
+        lst = self._config.get("ignored_entries", [])
+        if ignored and fp not in lst:
+            lst.append(fp)
+        elif not ignored and fp in lst:
+            lst.remove(fp)
+        self._config["ignored_entries"] = lst
+        self._save_config()
+        with self._state_lock:
+            self._rebuild_state_cache_locked()
+        return 200, {"ok": True}
+
+    def _api_ignore_mod(self, payload):
+        """v3.2.0: ignorar un mod entero (todas sus entradas de golpe)."""
+        mod = str(payload.get("mod") or "").strip()
+        if not mod or len(mod) > 512:
+            return 400, "invalid mod"
+        ignored = bool(payload.get("ignored", True))
+        lst = self._config.get("ignored_mods", [])
+        if ignored and mod not in lst:
+            lst.append(mod)
+        elif not ignored and mod in lst:
+            lst.remove(mod)
+        self._config["ignored_mods"] = lst
+        self._save_config()
+        with self._state_lock:
+            self._rebuild_state_cache_locked()
+        return 200, {"ok": True}
+
+    def _api_clear_ignored_list(self, payload):
+        """v3.2.0: boton "Restaurar todo" de la pestana Ignorados."""
+        self._config["ignored_entries"] = []
+        self._config["ignored_mods"] = []
         self._save_config()
         with self._state_lock:
             self._rebuild_state_cache_locked()
@@ -4713,21 +5652,46 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
     # ==================== Servidor HTTP ====================
 
     def _start_server(self):
+        """Arranca el servidor en 127.0.0.1 (v3.3.0: logica de puertos nueva).
+
+        Orden de decision:
+          1. setting web_server_port (por defecto 9088): se intenta ESE
+             puerto tal cual. Si esta ocupado (otro plugin/app tardo mas en
+             bindarlo), NO se deja el plugin muerto: se pasa al punto 2 y
+             se deja nota en el debug log.
+          2. auto-seleccion: se prueban 9088, 9089... hasta 9098 (rango
+             AUTO_PORT_RANGE) y se queda con el primero libre. Es tambien
+             el significado de web_server_port=0 para quien prefiera
+             auto en lugar de un puerto fijo.
+
+        El bind usa _ExclusiveHTTPServer: en Windows pide SO_EXCLUSIVEADDRUSE
+        para que OTRO plugin con servidor propio en el mismo puerto no pueda
+        robarle las conexiones a este (el caso "abro ModKey Manager y me
+        carga el otro plugin" que reporto el autor).
+        """
         if self._server is not None:
             return
         try:
-            port = self._get_int_setting('web_server_port', DEFAULT_PORT)
-            if port == 0:
-                for p in range(8765, 8776):
+            setting_port = self._get_int_setting('web_server_port', DEFAULT_PORT)
+            if setting_port and setting_port > 0:
+                try:
+                    self._server = _ExclusiveHTTPServer(
+                        ("127.0.0.1", setting_port), self._make_handler())
+                    self._server_port = setting_port
+                except OSError as e:
+                    self._debug_log(
+                        f"[SERVER] Puerto {setting_port} ocupado ({e}); "
+                        f"se prueba auto-seleccion en {AUTO_PORT_RANGE.start}-"
+                        f"{AUTO_PORT_RANGE.stop - 1}")
+            if self._server is None:
+                for p in AUTO_PORT_RANGE:
                     try:
-                        self._server = ThreadingHTTPServer(("127.0.0.1", p), self._make_handler())
+                        self._server = _ExclusiveHTTPServer(
+                            ("127.0.0.1", p), self._make_handler())
                         self._server_port = p
                         break
                     except OSError:
                         continue
-            else:
-                self._server = ThreadingHTTPServer(("127.0.0.1", port), self._make_handler())
-                self._server_port = port
             if self._server is None:
                 self._debug_log("[SERVER] No se pudo bindar ningun puerto")
                 return
@@ -4857,8 +5821,12 @@ class ModKeyManagerPlugin(mobase.IPluginTool if mobase else object):
                         handlers = {
                             "/api/ignore": plugin_self._api_ignore,
                             "/api/unignore_all": plugin_self._api_unignore_all,
+                            "/api/ignore_entry": plugin_self._api_ignore_entry,
+                            "/api/ignore_mod": plugin_self._api_ignore_mod,
+                            "/api/clear_ignored_list": plugin_self._api_clear_ignored_list,
                             "/api/open_file": plugin_self._api_open_file,
                             "/api/open_location": plugin_self._api_open_location,
+                            "/api/dup_open_location": plugin_self._api_dup_open_location,
                             "/api/binding": plugin_self._api_binding_detail,
                             "/api/edit_binding": plugin_self._api_edit_binding,
                             "/api/set_config": plugin_self._api_set_config,
